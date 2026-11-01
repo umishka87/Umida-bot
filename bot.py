@@ -1,816 +1,1479 @@
-# -*- coding: utf-8 -*-
 """
-Umida AI Content bot — v6.0
-30 kunlik sikl, kuniga 2 post (10:00 va 19:00 Toshkent = 05:00 va 14:00 UTC).
-Ertalab: dars / yangilik / pul ishlash. Kechqurun: har kuni tayyor PROMPT (nusxa olinadigan blok).
-Har bir post ostida CTA (Instagram) bor.
+@AiContentCreatorUZ bot v7.0 (noyabr 2026)
+
+- Kuniga 2 marta: 10:00 va 19:00 (Toshkent) = 05:00 va 14:00 UTC
+- Har safar avval rus tilidagi post, keyin o'zbek tilidagi post
+- Faqat matn, rasmsiz
+- Promptlar <pre> ichida (Telegram'da "Nusxa olish" tugmasi)
+- So'rovnomalar haqiqiy Telegram so'rovnomasi sifatida
+- Sikl kuni 1-noyabrdan sana bo'yicha hisoblanadi.
+  Railway qayta ishga tushsa ham hech narsa qaytadan boshlanmaydi.
+- 1-noyabr: faqat kechki post (19:00). 2-noyabrdan ertalab va kechqurun.
 """
 
 import os
-import logging
+import html
 import asyncio
-from datetime import datetime, date, timezone, timedelta
+import logging
+import datetime
 
-import requests
-from telegram import Bot
+from telegram import Bot, LinkPreviewOptions
 from telegram.constants import ParseMode
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
-from apscheduler.triggers.interval import IntervalTrigger
 
-# ============================================
+# ----------------------------------------------------------------------
 # SOZLAMALAR
-# ============================================
-logging.basicConfig(
-    format="%(asctime)s - %(levelname)s - %(message)s",
-    level=logging.INFO,
-)
-logger = logging.getLogger(__name__)
+# ----------------------------------------------------------------------
+TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN") or os.environ.get("BOT_TOKEN")
+if not TOKEN:
+    raise RuntimeError("TELEGRAM_BOT_TOKEN (yoki BOT_TOKEN) Railway Variables ichida yo'q")
+CHANNEL_ID = os.environ.get("CHANNEL_ID", "@AiContentCreatorUZ")
 
-BOT_TOKEN = os.environ["BOT_TOKEN"]
-UNSPLASH_ACCESS_KEY = os.environ.get("UNSPLASH_ACCESS_KEY", "")
-CHANNEL_USERNAME = os.environ.get("CHANNEL_USERNAME", "@AiContentCreatorUZ")
-
+EPOCH = datetime.date(2026, 11, 1)      # 1-kun = 1-noyabr
 CYCLE_DAYS = 30
-EPOCH = date(2026, 1, 1)               # sikl shu sanadan hisoblanadi (fayl kerak emas)
-TELEGRAM_CAPTION_LIMIT = 1024
-PUBLISH_ON_STARTUP = False             # True qilsangiz, ishga tushganda darrov post qiladi
+TZ_OFFSET = datetime.timedelta(hours=5)  # Toshkent = UTC+5
+CATCHUP_DATE = datetime.date(2026, 11, 1)  # bugun 19:00 dan keyin ishga tushsa, kechki postni chiqaradi
 
-INSTAGRAM_URL = "https://www.instagram.com/umishka_abdukarimova?utm_source=qr"
+INSTAGRAM = "https://www.instagram.com/umishka_abdukarimova?utm_source=qr"
+HASHTAGS = "#uzbekistan #tashkent #toshkent #uzb #uzbek #uzbekiston #tashkentcity"
+CTA = {
+    "ru": "📸 Мои работы в Instagram: " + INSTAGRAM,
+    "uz": "📸 Ishlarim Instagram'da: " + INSTAGRAM,
+}
 
-HASHTAGS = ("#uzbekistan #tashkent #toshkent #uzb #uzbek #uzbekiston #tashkentcity "
-            "#andijon #namangan #samarkand #buxoro #fargona "
-            "#telegram_yulduzlari #zortv #yulduzlari "
-            "#uzbekcha #uzbegim #uzbeks #uzbekistan_inst")
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+log = logging.getLogger("bot")
 
-CTA_LINES = [
-    "📲 Har kuni foydali AI darslar shu yerda. Instagram sahifamga ham qo'shiling:",
-    "❓ Savolingiz bo'lsa Instagram'da yozing, javob beraman:",
-    "🔥 Ko'proq namuna va ish natijalarim Instagram'da:",
-    "💡 Yangi kontentdan xabardor bo'ling. Instagram:",
-    "🙌 Yoqdimi? Instagram sahifamga obuna bo'ling:",
-    "📸 Kundalik AI kontent Instagram'da ham bor:",
-]
+bot = Bot(token=TOKEN)
 
-bot = Bot(token=BOT_TOKEN)
 
+def tashkent_now():
+    return datetime.datetime.now(datetime.timezone.utc) + TZ_OFFSET
 
-# ============================================
-# SIKL KUNI
-# ============================================
-def cycle_day() -> int:
-    """Bugungi sikl kuni: 1..30. Fiksirlangan sanadan hisoblanadi, redeploy'da nolga tushmaydi."""
-    return (date.today() - EPOCH).days % CYCLE_DAYS + 1
 
+def cycle_day(d=None):
+    d = d or tashkent_now().date()
+    return (d - EPOCH).days % CYCLE_DAYS + 1
 
-def get_cta(day: int) -> str:
-    line = CTA_LINES[(day - 1) % len(CTA_LINES)]
-    return f"{line}\n{INSTAGRAM_URL}"
 
+def T(ru, uz):
+    return {"kind": "text", "ru": ru, "uz": uz}
 
-def esc(s: str) -> str:
-    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
+def P(ru, uz, prompt, ru_after, uz_after):
+    return {"kind": "prompt", "ru": ru, "uz": uz, "prompt": prompt,
+            "ru_after": ru_after, "uz_after": uz_after}
 
-# ============================================
-# ERTALABKI POSTLAR (30 ta) — oddiy matn
-# ============================================
-MORNING_POSTS = [
-    # ---- BLOK 1: ChatGPT (kun 1-5) ----
-    {"img": "artificial intelligence technology", "text":
-"""ChatGPT bilan rasm yaratish 🎨
 
-Bugundan boshlab 25 kun davomida eng mashhur AI rasm vositalarini o'rganamiz. Birinchisi — ChatGPT.
+def POLL(ru_q, ru_opts, uz_q, uz_opts):
+    return {"kind": "poll",
+            "ru": {"q": ru_q, "options": ru_opts},
+            "uz": {"q": uz_q, "options": uz_opts}}
 
-ChatGPT ichida rasm yaratish modeli bor (gpt-image-2). U nima qila oladi:
-• matndan chiroyli rasm yaratadi
-• rasm ustiga o'qiladigan yozuv chiqaradi
-• o'z rasmingizni tahrirlaydi (fon, ranglar)
-• yuqori sifat (2K)
 
-Nimalar mumkin emas:
-• real mashhur odamlar yuzi (bloklaydi)
-• deepfake, zo'ravonlik, erotika
+# ----------------------------------------------------------------------
+# ERTALABKI POSTLAR (10:00)
+# ----------------------------------------------------------------------
+MORNING = {}
+# ----------------------------------------------------------------------
+# KECHKI POSTLAR (19:00)
+# ----------------------------------------------------------------------
+EVENING = {}
 
-Nima uchun ishlatamiz: mahsulot rasmi, post uchun rasm, video oblojkasi.
+# ===================== 1-KUN =====================
+EVENING[1] = T(
+"""Привет! В канале обновление 🔄
 
-⚠️ Bepul limit bor, lekin u tez-tez o'zgaradi. Aniq holatni ilovada tekshiring.
+Уроков больше не будет. Теперь здесь короткие и полезные посты про AI-контент:
 
-Ertaga: ChatGPT'da to'g'ri prompt qanday yoziladi."""},
+✨ готовые промпты для фото
+📈 как AI помогает продавать и вести соцсети
+📰 важные новости без лишнего шума
+⚠️ истории, на которых лучше учиться на чужом опыте
+💬 опросы и вопросы для вас
 
-    {"img": "writing notes desk plan", "text":
-"""ChatGPT uchun prompt qanday yoziladi ✍️
+Каждый день в 10:00 и 19:00. На русском и на узбекском.
 
-Yaxshi rasm = yaxshi tavsif. ChatGPT oddiy gapni ham tushunadi, lekin aniq yozsangiz natija zo'r bo'ladi.
+Сохраните канал и отправьте другу, которому это пригодится 🤝""",
+"""Salom! Kanalda yangilanish 🔄
 
-Yaxshi promptda 4 narsa bo'lsin:
-1. Nima (mahsulot yoki obyekt)
-2. Qayerda (fon, joy)
-3. Yorug'lik va uslub (soft light, studio, minimal)
-4. Format (4:5, 1:1, 16:9)
+Darslar endi bo'lmaydi. Endi bu yerda AI-kontent haqida qisqa va foydali postlar:
 
-Misol:
-"Atir shishasi, oq marmar fonda, yumshoq tabiiy yorug'lik, minimal, studiya sifati, 4:5"
+✨ foto uchun tayyor promptlar
+📈 AI qanday qilib sotishga va ijtimoiy tarmoqlarni yuritishga yordam beradi
+📰 ortiqcha shovqinsiz muhim yangiliklar
+⚠️ boshqalarning tajribasidan o'rganish uchun hikoyalar
+💬 siz uchun so'rovnomalar va savollar
 
-Maslahat: ingliz tilida yozsangiz natija ko'pincha aniqroq. Kerak bo'lsa ChatGPT'dan promptni ingliz tiliga o'girishni so'rang.
+Har kuni 10:00 va 19:00 da. Rus va o'zbek tillarida.
 
-Bugun kechqurun tayyor prompt beraman, sinab ko'rasiz.
+Kanalni saqlab qo'ying va kerak bo'ladigan do'stingizga yuboring 🤝""")
 
-⚠️ Natija darrov ideal bo'lmasligi mumkin — 2-3 marta qayta urinib ko'ring."""},
+# ===================== 2-KUN =====================
+MORNING[2] = T(
+"""📰 В ChatGPT появится реклама прямо внутри генерации картинок
 
-    {"img": "social media phone creator", "text":
-"""AI kichik kreatorlarni katta o'yinchi qildi 📈
+OpenAI начинает тестировать новый формат: визуальную рекламу в разделе, где люди создают изображения. Сначала тест проходит в США, для бесплатных пользователей и тарифа Go.
 
-So'nggi paytda ijtimoiy tarmoqlarda qiziq holat: endi katta byudjet shart emas. AI oddiy kreatorga ham professional ko'rinishdagi kontent yaratish imkonini berdi.
+Почему это важно для бизнеса?
+Люди всё чаще ищут идеи и вдохновение не в поисковике, а в AI. И бренды скоро смогут показываться именно там, в момент, когда человек что-то придумывает и создаёт.
 
-2026-da eng ko'p ko'rilayotgan kontent — jonli, tabiiy va tez tayyorlangan videolar. Sayqallangan, qimmat reklama emas, aynan "insoniy" kontent yutyapti.
+Пока это только тест. Но тот, кто уже сейчас умеет делать качественный визуал, будет готов, когда новая площадка откроется шире.""",
+"""📰 ChatGPT'da rasm yaratish bo'limining ichida reklama paydo bo'ladi
 
-Xulosa oddiy: g'oya va tezlik pul va uskunadan muhimroq. AI sizga tezlikni beradi, g'oyani esa siz qo'shasiz.
+OpenAI yangi formatni sinovdan o'tkazishni boshlamoqda: odamlar rasm yaratadigan bo'limda vizual reklama. Avval sinov AQShda, bepul foydalanuvchilar va Go tarifi uchun o'tadi.
 
-Siz ham bugun bitta rasm yoki video yaratib ko'ring. Boshlash — eng qiyin qadam.
+Bu biznes uchun nega muhim?
+Odamlar g'oya va ilhomni tobora ko'proq qidiruv tizimida emas, AI ichida qidiryapti. Brendlar esa tez orada aynan o'sha joyda, odam biror narsa o'ylab topayotgan va yaratayotgan paytda ko'rinishi mumkin bo'ladi.
 
-⚠️ Trendlar tez o'zgaradi, lekin "tabiiylik yutadi" qoidasi qoladi."""},
+Hozircha bu faqat sinov. Lekin hozirdan sifatli vizual qilishni biladigan odam yangi maydon kengroq ochilganda tayyor bo'ladi.""")
 
-    {"img": "online shopping marketplace", "text":
-"""AI bilan pul ishlash: Marketplace infografikasi 🛒
+EVENING[2] = P(
+"""✨ Промпт: портрет в журнальном стиле
 
-Uzum, Wildberries, Ozon'da minglab sotuvchi bor. Hammasiga bitta narsa kerak: kartochka chiroyli ko'rinsin va sotilsin.
+Мягкий дневной свет у окна, спокойный уверенный образ. Подходит для аватарки, экспертного профиля и личного бренда.
 
-Infografika — bu mahsulot rasmi ustidagi qisqa ma'lumot: afzallik, o'lcham, tarkib. Aynan shu sotuvni oshiradi.
+Скопируйте промпт 👇""",
+"""✨ Prompt: jurnal uslubidagi portret
 
-Kim sotib oladi: marketplace sotuvchilari, kichik do'konlar, dizayneri yo'q tadbirkorlar.
+Deraza yonida yumshoq kunduzgi yorug'lik, xotirjam va ishonchli obraz. Avatar, ekspert profili va shaxsiy brend uchun mos.
 
-Qanday boshlash:
-1. 2-3 ta namuna kartochka tayyorlang.
-2. Portfolio qiling.
-3. Sotuvchilarga yozib, namunani ko'rsating.
+Promptni nusxa oling 👇""",
+"Editorial portrait of a young woman by a large window, soft natural daylight, gentle shadows on the face, neutral beige outfit, calm confident expression, shallow depth of field, shot on 85mm lens, realistic skin texture, muted warm tones, minimalist background, high-end magazine style, vertical 4:5",
+"💡 Замените цвет одежды и фона под свой бренд. Если генератор позволяет, загрузите своё фото как референс.",
+"💡 Kiyim va fon rangini brendingizga moslab o'zgartiring. Generator imkon bersa, o'z rasmingizni referens sifatida yuklang.")
 
-Muhim: pul kartochka uchun to'lanadi, tugma bosgani uchun emas. Siz xizmat va tezlik sotasiz. AI faqat ishni tezlashtiradi.
+# ===================== 3-KUN =====================
+MORNING[3] = T(
+"""💸 Почему AI-генераторы будут дорожать
 
-Eng oson kirish yo'li: buyurtma ko'p, boshlash arzon."""},
+Подписка на чат-бот почти не меняется в цене. А вот генераторы фото и видео это другая история.
 
-    {"img": "podcast microphone studio", "text":
-"""TikTok jonli savdoda AI ovozlarini taqiqladi 🎙
+Чтобы создать картинку или видео, нужны мощные серверы. И всё, из чего они состоят, дорожает:
+🔹 Meta, Amazon, Microsoft и Google за этот год вкладывают в AI-инфраструктуру около 750 млрд долларов
+🔹 один большой дата-центр стоит примерно 30 млрд долларов
+🔹 память для серверов стала дороже в 5 раз всего за год
 
-Qiziq yangilik: TikTok jonli savdo (live shopping) efirlarida AI ovozlar va oldindan yozilgan audiodan foydalanishni taqiqladi. Endi efirda host real vaqtda, jonli gapirishi kerak.
+Компании долго держали цены низкими, чтобы привлечь людей. Но бесконечно работать в минус невозможно.
 
-Sababi oddiy: odamlar jonli, haqiqiy muloqotni xohlaydi. AI hamma joyda ham o'rinli emas.
+Вывод простой: качественный AI-контент будет стоить дороже. Учитесь работать с ним сейчас.""",
+"""💸 Nega AI-generatorlar qimmatlashadi
 
-Bu bizga nima o'rgatadi? AI — kuchli vosita, lekin uni qayerda ishlatishni bilish kerak. Rasm, montaj, matn uchun — zo'r. Jonli muloqot o'rniga — yo'q.
+Chat-bot obunasining narxi deyarli o'zgarmayapti. Foto va video generatorlari esa boshqa gap.
 
-Aqlli kreator AI'ni to'g'ri joyda ishlatadi.
+Rasm yoki video yaratish uchun kuchli serverlar kerak. Ular nimadan iborat bo'lsa, hammasi qimmatlashyapti:
+🔹 Meta, Amazon, Microsoft va Google shu yili AI-infratuzilmaga taxminan 750 mlrd dollar sarflamoqda
+🔹 bitta katta data-markaz taxminan 30 mlrd dollar turadi
+🔹 serverlar uchun xotira bir yilda 5 baravar qimmatlashdi
 
-⚠️ Platforma qoidalari o'zgarib turadi, e'lonlarni kuzatib boring."""},
+Kompaniyalar odamlarni jalb qilish uchun uzoq vaqt narxlarni past ushlab turdi. Lekin cheksiz zarar bilan ishlab bo'lmaydi.
 
-    # ---- BLOK 2: Nano Banana (kun 6-10) ----
-    {"img": "google technology app", "text":
-"""Nano Banana — Google'ning rasm vositasi 🍌
+Xulosa oddiy: sifatli AI-kontent qimmatroq bo'ladi. U bilan ishlashni hozirdan o'rganing.""")
 
-Ikkinchi vositamiz — Nano Banana. Bu Google Gemini ichidagi rasm yaratish va tahrirlash modeli.
+EVENING[3] = T(
+"""🛍 Продающая картинка товара: в чём секрет
 
-Gemini ilovasida "Rasm yaratish" bo'limida uch rejim bor: Fast, Thinking va Pro. Ko'pchilik uchun Fast (Nano Banana 2) yetarli.
+Обычное фото показывает, что вы продаёте. Продающая картинка показывает, как жизнь клиента станет лучше.
 
-U nimada kuchli:
-• tayyor rasmni tahrirlash (fon almashtirish, ortiqchani olib tashlash)
-• eski suratlarni tiklash
-• rasm ustiga aniq yozuv (hatto boshqa tillarda)
-• yuqori sifat
+Примеры:
+☕ не просто кружка, а уютное утро у окна с кофе
+👜 не просто сумка, а образ для встречи в кафе
+🧴 не просто крем, а свежая сияющая кожа
 
-Nima uchun ishlatamiz: mavjud fotoni tozalash, fon almashtirish, retush.
+С AI такую картинку можно сделать без студии, модели и реквизита. Нужно только фото товара и правильная идея.
 
-Muhim: har bir rasmda ko'rinmas SynthID belgisi bo'ladi (AI ekanini bildiradi).
+Перед генерацией спросите себя: какую эмоцию должен почувствовать покупатель?""",
+"""🛍 Sotadigan mahsulot rasmi: siri nimada
 
-Ertaga: Nano Banana uchun prompt qanday yoziladi."""},
+Oddiy foto nima sotayotganingizni ko'rsatadi. Sotadigan rasm esa mijozning hayoti qanday yaxshilanishini ko'rsatadi.
 
-    {"img": "photo editing software", "text":
-"""Nano Banana uchun prompt ✍️
+Misollar:
+☕ shunchaki krujka emas, deraza yonida qahva bilan shinam tong
+👜 shunchaki sumka emas, kafedagi uchrashuv uchun obraz
+🧴 shunchaki krem emas, yangi va yorqin teri
 
-Nano Banana'ning kuchi — tahrirlash. Ya'ni siz rasm yuklab, "nima o'zgartirishni" aytasiz.
+AI bilan bunday rasmni studiya, model va rekvizitsiz qilish mumkin. Faqat mahsulot rasmi va to'g'ri g'oya kerak.
 
-Tahrirlash uchun oddiy buyruq bering:
-• "fonni oq studiya foniga almashtir"
-• "orqadagi odamni olib tashla"
-• "rasmni yorqinroq va tiniqroq qil"
-• "bu eski suratni tikla va ranglarni tirilt"
+Generatsiyadan oldin o'zingizdan so'rang: xaridor qanday his-tuyg'uni sezishi kerak?""")
 
-Yangi rasm yaratish uchun esa oddiy ChatGPT qoidasi ishlaydi: nima, qayerda, yorug'lik, format.
+# ===================== 4-KUN =====================
+MORNING[4] = T(
+"""💬 Вопрос к вам
 
-Maslahat: bitta buyruqda bitta o'zgarish yozing. Natija aniqroq chiqadi.
+Что вы уже пробовали делать с AI?
 
-Bugun kechqurun tayyor prompt beraman.
+🖼 картинки
+🎬 видео
+✍️ тексты
+🤷‍♀️ пока ничего, только присматриваюсь
 
-⚠️ Gemini bepul limit bilan ishlaydi, aniq holatni ilovada tekshiring."""},
+Напишите в комментариях, что получилось, а что нет. По вашим ответам я буду подбирать темы для следующих постов 🙌""",
+"""💬 Sizga savol
 
-    {"img": "privacy data security", "text":
-"""Meta yangi AI vositasini bir necha kunda o'chirdi ⚠️
+AI bilan nimalarni qilib ko'rgansiz?
 
-Qiziq voqea: Meta "Muse Image" degan AI rasm vositasini chiqardi. Unda bir funksiya bor edi — boshqa odamning ochiq Instagram rasmlaridan AI rasm yaratish mumkin edi.
+🖼 rasmlar
+🎬 videolar
+✍️ matnlar
+🤷‍♀️ hali hech narsa, faqat kuzatyapman
 
-Odamlar buni yoqtirmadi: bu shaxsiy rasmlarni ruxsatsiz ishlatish edi. Katta norozilikdan so'ng Meta bu funksiyani bir necha kunda olib tashladi va "xato qildik" dedi.
+Izohlarda nima chiqqanini va nima chiqmaganini yozing. Javoblaringizga qarab keyingi postlar uchun mavzu tanlayman 🙌""")
 
-Bu bizga nimani o'rgatadi? AI kuchli, lekin shaxsiy chegara muhim. Boshqaning rasmini ruxsatsiz ishlatmang. O'zingiznikini himoya qiling.
+EVENING[4] = P(
+"""✨ Промпт: товар на белом фоне
 
-Axloq — kreator obro'sining asosi."""},
+Чистое фото для маркетплейса и каталога: ровный свет, мягкая тень, ничего лишнего.
 
-    {"img": "marketing target advertising", "text":
-"""AI bilan pul ishlash: Reklama kreativlari 🎯
+Скопируйте промпт 👇""",
+"""✨ Prompt: oq fonda mahsulot
 
-Har qanday biznes reklama beradi. Reklama uchun doim yangi banner kerak, chunki eski reklama tez "charchaydi".
+Marketpleys va katalog uchun toza foto: tekis yorug'lik, yumshoq soya, ortiqcha hech narsa yo'q.
 
-Kreativ — bu target reklama uchun rasm yoki banner. Unda jozibali sarlavha, mahsulot va harakatga chaqiruv bo'ladi.
+Promptni nusxa oling 👇""",
+"Professional e-commerce product photo of [your product] on a pure white background, soft even studio lighting, subtle natural shadow under the product, sharp focus, true-to-life colors, centered composition, high resolution, clean minimal look, square 1:1",
+"💡 Вместо [your product] напишите свой товар на английском, например ceramic coffee mug. Если генератор позволяет, загрузите фото своего товара.",
+"💡 [your product] o'rniga mahsulotingizni inglizcha yozing, masalan ceramic coffee mug. Generator imkon bersa, mahsulotingiz rasmini yuklang.")
 
-Kim sotib oladi: SMM mutaxassislar, reklama beradigan kichik biznes, agentliklar.
+# ===================== 5-KUN =====================
+MORNING[5] = T(
+"""📸 Нейрофотосессия для брендов
 
-Qanday boshlash:
-1. 3-4 xil uslubda namuna kreativ tayyorlang.
-2. SMM mutaxassislarga taklif qiling.
-3. Bittalab emas, paket qilib soting (masalan oyiga 10 ta).
+Обычная съёмка это студия, фотограф, модель, свет и реквизит. Несколько дней подготовки и приличный бюджет. А через месяц снова нужен новый контент.
 
-Muhim: bu yerda pul doimiylikdan chiqadi. Bir mijoz har oy kreativ oladi, ya'ni uzoq muddat pul keltiradi.
+Нейрофотосессия работает иначе:
+✅ нужен только ваш товар или пара его фото
+✅ любой фон и локация: от кафе в Париже до зимнего леса
+✅ один товар в десятках образов
+✅ готовый контент на месяц вперёд
+✅ не нужно ждать погоду, модель и свободную студию
 
-G'oya va did siznikida — aynan shuning uchun to'laydilar."""},
+Особенно удобно для одежды, косметики, украшений, еды и декора.
 
-    {"img": "miniature toy figurine", "text":
-"""Butun dunyo AI bilan "figurka" yasayapti 🧸
+Хотите нейрофотосессию для своего бренда? Пишите мне в Direct Instagram 👇""",
+"""📸 Brendlar uchun neyrofotosessiya
 
-So'nggi oylarda internetda qiziq trend: odamlar o'z suratlarini AI orqali kichik kolleksion figurkaga yoki eski uslubdagi studiya portretiga aylantiryapti.
+Oddiy suratga olish bu studiya, fotograf, model, yorug'lik va rekvizit. Bir necha kunlik tayyorgarlik va jiddiy byudjet. Bir oydan keyin esa yana yangi kontent kerak.
 
-Google'ning Nano Banana modeli aynan shu bilan mashhur bo'ldi — bitta buyruq bilan suratingizni retro yoki figurka uslubiga o'giradi.
+Neyrofotosessiya boshqacha ishlaydi:
+✅ faqat mahsulotingiz yoki uning bir-ikkita rasmi kerak
+✅ istalgan fon va joy: Parijdagi kafedan qishki o'rmongacha
+✅ bitta mahsulot o'nlab obrazlarda
+✅ bir oy oldinga tayyor kontent
+✅ ob-havo, model va bo'sh studiyani kutish shart emas
 
-Nega bu muhim? Chunki bu oddiy, qiziqarli va tez tarqaladi. Ana shunday yengil kontent obunachi yig'ishda yaxshi ishlaydi.
+Ayniqsa kiyim, kosmetika, taqinchoqlar, taom va dekor uchun qulay.
 
-Siz ham o'z suratingiz bilan sinab ko'ring va natijani do'stlaringizga ulashing.
+Brendingiz uchun neyrofotosessiya kerakmi? Instagram Direct'ga yozing 👇""")
 
-⚠️ Shaxsiy suratlar bilan ishlaganda ehtiyot bo'ling, faqat o'zingiznikini ishlating."""},
+EVENING[5] = T(
+"""📦 Фото товара без студии
 
-    # ---- BLOK 3: Seedream (kun 11-15) ----
-    {"img": "abstract technology waves", "text":
-"""Seedream — ByteDance'ning rasm modeli 🌊
+Многие продавцы откладывают продажи, потому что «нет нормальных фото». А студия стоит денег и времени.
 
-Uchinchi vositamiz — Seedream (TikTok'ni yaratgan ByteDance kompaniyasidan). So'nggi avlodlari (4.5 va 5.0) juda kuchli.
+Как это можно сделать с AI:
+1️⃣ Сфотографируйте товар на телефон при дневном свете
+2️⃣ Загрузите фото в генератор
+3️⃣ Опишите нужный фон и настроение
+4️⃣ Проверьте, что товар не изменился: цвет, логотип, форма
 
-U nimada zo'r:
-• juda tez ishlaydi (bir necha soniya)
-• yuqori sifat, 4K gacha
-• bir buyruqda bir nechta mos rasm yaratadi
-• tahrirlash va matn chiqarish yaxshi
+Последний пункт самый важный. Покупатель должен получить ровно то, что видел на фото. Иначе будут возвраты и плохие отзывы.""",
+"""📦 Studiyasiz mahsulot rasmi
 
-Nima uchun ishlatamiz: reklama vizuali, bir uslubdagi rasmlar to'plami, mahsulot rasmlari.
+Ko'p sotuvchilar "yaxshi rasm yo'q" deb sotuvni kechiktiradi. Studiya esa pul va vaqt talab qiladi.
 
-Seedream'ni turli AI platformalar orqali sinash mumkin, ba'zilarida bepul.
+AI bilan buni qanday qilish mumkin:
+1️⃣ Mahsulotni kunduzgi yorug'likda telefonga suratga oling
+2️⃣ Rasmni generatorga yuklang
+3️⃣ Kerakli fon va kayfiyatni tasvirlab bering
+4️⃣ Mahsulot o'zgarmaganini tekshiring: rangi, logotipi, shakli
 
-⚠️ Bepul imkoniyatlar saytdan saytga farq qiladi, aniq holatni tekshiring.
+Oxirgi qadam eng muhimi. Xaridor rasmda nimani ko'rgan bo'lsa, aynan shuni olishi kerak. Aks holda qaytarishlar va yomon sharhlar bo'ladi.""")
 
-Ertaga: Seedream uchun prompt qanday yoziladi."""},
+# ===================== 6-KUN =====================
+MORNING[6] = T(
+"""🗓 Контент на месяц вперёд за один раз
 
-    {"img": "poster graphic design", "text":
-"""Seedream uchun prompt ✍️
+С AI не нужно каждую неделю думать, где взять фото для постов.
 
-Seedream aniq va batafsil tavsifni yaxshi ko'radi. Ayniqsa reklama va matnli dizayn uchun kuchli.
+Можно сразу заказать или сделать контент на весь месяц, учитывая:
+🎉 праздники
+🛍 распродажи, например 11.11 и Чёрную пятницу
+❄️ сезон и погоду
+📅 выходные и особые даты вашего бизнеса
 
-Yaxshi promptda shularni ayting:
-• mavzu (nima)
-• joylashuv (grid, poster, triptix)
-• matn joyi (sarlavha, kichik matn, CTA)
-• uslub va ranglar
+Вы один раз составляете план, и на месяц вперёд у вас готовы фото для постов, сторис и рекламы.
 
-Matn kerak bo'lsa, uni qo'shtirnoq ichiga oling:
-"... sarlavha: 'YOZGI CHEGIRMA' ..."
+А освободившееся время можно потратить на клиентов и продажи.""",
+"""🗓 Bir oylik kontent bir martada
 
-Misol:
-"Poster, oq fon, yuqorida sarlavha: 'NEW COLLECTION', pastda mahsulot, minimal, zamonaviy, 4K"
+AI bilan har hafta postlar uchun rasmni qayerdan olishni o'ylash shart emas.
 
-Bugun kechqurun tayyor prompt beraman.
+Butun oy uchun kontentni birdaniga buyurtma qilish yoki tayyorlash mumkin, bunda hisobga olinadi:
+🎉 bayramlar
+🛍 chegirmalar, masalan 11.11 va Black Friday
+❄️ fasl va ob-havo
+📅 dam olish kunlari va biznesingizning maxsus sanalari
 
-⚠️ Har doim natijadagi matnni tekshiring, AI ba'zan harf xato yozadi."""},
+Bir marta reja tuzasiz va bir oy oldinga postlar, storislar va reklama uchun rasmlar tayyor bo'ladi.
 
-    {"img": "video camera production", "text":
-"""AI endi rasmni videoga aylantiryapti 🎬
+Bo'shagan vaqtni esa mijozlar va sotuvga sarflash mumkin.""")
 
-Qiziq yo'nalish: 2026-da ko'plab platformalar rasmni jonli videoga aylantirish imkonini qo'shdi. Masalan X (Twitter)'ning Grok vositasi bir nechta rasmdan 30 soniyagacha video yaratadi. Google Photos ichida ham qisqa videoni tahrirlash paydo bo'ldi.
+EVENING[6] = P(
+"""✨ Промпт: кофе в уютном кафе
 
-Bu nima degani? Endi bitta chiroyli rasmdan qisqa Reels yoki reklama roliki yasash osonlashdi.
+Тёплое утреннее фото, от которого хочется зайти на чашку кофе. Для кофеен, кондитерских и меню.
 
-Bu ayniqsa video suratga olishga imkoni yo'qlar uchun katta yangilik.
+Скопируйте промпт 👇""",
+"""✨ Prompt: shinam kafedagi qahva
 
-Biz buni 14-kun (video bilan pul ishlash) mavzusida batafsil ko'ramiz.
+Bir piyola qahva ichgani kirgingiz keladigan iliq tonggi foto. Qahvaxonalar, qandolatxonalar va menyu uchun.
 
-⚠️ Bepul limitlar va sifat platformaga qarab farq qiladi."""},
+Promptni nusxa oling 👇""",
+"Cozy lifestyle photo of a cappuccino with latte art on a wooden table in a sunlit cafe, morning light through the window, steam rising, croissant on a small plate nearby, blurred cafe interior in the background, warm earthy tones, shallow depth of field, realistic, inviting atmosphere, vertical 4:5",
+"💡 Замените cappuccino и croissant на свои позиции из меню.",
+"💡 cappuccino va croissant o'rniga menyungizdagi mahsulotlarni yozing.")
 
-    {"img": "video production filming", "text":
-"""AI bilan pul ishlash: Video roliklar 🎬
+# ===================== 7-KUN =====================
+MORNING[7] = T(
+"""⚠️ Не давайте AI пароли от банка
 
-Bugun video hammaga kerak: Reels, Shorts, reklama roliklari. Lekin suratga olish qimmat va uzoq. Aynan shu yerda imkoniyat bor.
+Bank of America призвал своих клиентов не делиться паролями и данными от банковских аккаунтов с AI-ассистентами.
+
+AI-помощники становятся всё удобнее: читают почту, заполняют формы, помогают с покупками. И появляется соблазн дать им доступ ко всему сразу.
+
+Простые правила:
+🔒 не отправляйте в чат пароли, коды из СМС и данные карты
+🔒 не загружайте фото паспорта и банковских документов
+🔒 подключайте AI только к тем сервисам, где это действительно нужно
+
+AI это помощник, а не человек, которому можно доверить ключи от дома.""",
+"""⚠️ AI'ga bank parollarini bermang
+
+Bank of America mijozlarini bank akkauntlari parollari va ma'lumotlarini AI-yordamchilarga bermaslikka chaqirdi.
+
+AI-yordamchilar tobora qulay bo'lyapti: pochtani o'qiydi, formalarni to'ldiradi, xaridlarda yordam beradi. Va hammasiga birdaniga ruxsat berib yuborish istagi paydo bo'ladi.
+
+Oddiy qoidalar:
+🔒 chatga parol, SMS-kod va karta ma'lumotlarini yubormang
+🔒 pasport va bank hujjatlari rasmini yuklamang
+🔒 AI'ni faqat haqiqatan kerak bo'lgan xizmatlarga ulang
+
+AI bu yordamchi, uy kalitini ishonib topshirish mumkin bo'lgan odam emas.""")
+
+EVENING[7] = T(
+"""Тренды не продают 🤷‍♀️
+
+Вы повторили трендовое видео. Пришли просмотры. Подписок ноль, заявок ноль. Знакомо?
+
+Тренд даёт охват. Но охват сам по себе ничего не приносит: люди посмотрели и пошли листать дальше.
+
+Перед тем как делать контент, задайте себе один вопрос: чего я жду от этого поста?
+
+👀 Просмотры. Тогда тренды подходят.
+➕ Подписки. Нужно что-то своё, необычное, чтобы захотелось увидеть продолжение.
+💰 Продажи. Нужен контент, где видно товар, пользу и почему купить именно у вас.
+
+Это всегда разный контент. И делается он по-разному.
+
+Тот, кто понимает свою цель, делает меньше постов, но получает больше результата.""",
+"""Trendlar sotmaydi 🤷‍♀️
+
+Siz trenddagi videoni takrorladingiz. Ko'rishlar keldi. Obunachilar yo'q, buyurtmalar yo'q. Tanishmi?
+
+Trend qamrov beradi. Lekin qamrovning o'zi hech narsa olib kelmaydi: odamlar ko'rdi va aylantirishda davom etdi.
+
+Kontent qilishdan oldin o'zingizga bitta savol bering: bu postdan nima kutyapman?
+
+👀 Ko'rishlar. Unda trendlar mos keladi.
+➕ Obunachilar. O'zingizga xos, g'ayrioddiy narsa kerak, davomini ko'rgisi kelsin.
+💰 Sotuvlar. Mahsulot, foyda va nega aynan sizdan sotib olish kerakligi ko'rinadigan kontent kerak.
+
+Bu har doim har xil kontent. Va har xil usulda qilinadi.
+
+Maqsadini tushungan odam kamroq post qiladi, lekin ko'proq natija oladi.""")
+
+# ===================== 8-KUN =====================
+MORNING[8] = POLL(
+    "Для чего вам AI?",
+    ["Для бизнеса", "Для блога", "Для работы", "Просто интересно"],
+    "AI sizga nima uchun kerak?",
+    ["Biznes uchun", "Blog uchun", "Ish uchun", "Shunchaki qiziq"])
+
+EVENING[8] = T(
+"""🤔 Миф: AI заменит всех
+
+На деле AI заменяет не людей, а отдельные задачи.
+
+Он быстро делает картинку, черновик текста, варианты рекламы. Но он не знает ваших клиентов, не понимает, что продаётся именно в вашем городе, и не отвечает за результат.
+
+Поэтому выигрывают не те, кто боится AI, и не те, кто отдаёт ему всё. Выигрывают те, кто использует AI как инструмент и добавляет свой вкус, опыт и понимание аудитории.
+
+Работу теряет не тот, кого заменил AI. А тот, кого обогнал человек, который умеет работать с AI.""",
+"""🤔 Afsona: AI hammaning o'rnini egallaydi
+
+Aslida AI odamlarning emas, alohida vazifalarning o'rnini egallaydi.
+
+U rasmni, matn qoralamasini, reklama variantlarini tez qiladi. Lekin u mijozlaringizni bilmaydi, aynan sizning shahringizda nima sotilishini tushunmaydi va natija uchun javob bermaydi.
+
+Shuning uchun AI'dan qo'rqqanlar ham, unga hamma narsani topshirganlar ham yutmaydi. AI'dan vosita sifatida foydalanib, unga o'z didi, tajribasi va auditoriyani tushunishini qo'shganlar yutadi.
+
+Ishni AI o'rnini egallagan odam emas, AI bilan ishlashni biladigan odam quvib o'tgan odam yo'qotadi.""")
+
+# ===================== 9-KUN =====================
+MORNING[9] = T(
+"""🛍 11.11 уже скоро. Визуал готов?
+
+11 ноября один из самых больших дней распродаж. В этот день покупатели листают десятки предложений, и выигрывает тот, чья картинка останавливает взгляд.
+
+Что можно сделать с AI за один вечер:
+🔸 баннер с акцией для сторис
+🔸 фото товаров в праздничном стиле
+🔸 несколько вариантов рекламы, чтобы проверить, какой работает лучше
+🔸 обложки для карточек на маркетплейсе
+
+Главное правило: товар и размер скидки должны быть понятны за одну секунду.""",
+"""🛍 11.11 yaqin. Vizual tayyormi?
+
+11-noyabr eng katta chegirma kunlaridan biri. Bu kuni xaridorlar o'nlab takliflarni ko'rib chiqadi va rasmi nigohni to'xtatgan odam yutadi.
+
+AI bilan bir kechada nima qilish mumkin:
+🔸 storis uchun aksiya banneri
+🔸 bayramona uslubdagi mahsulot rasmlari
+🔸 qaysi biri yaxshi ishlashini tekshirish uchun bir nechta reklama varianti
+🔸 marketpleysdagi kartochkalar uchun muqovalar
+
+Asosiy qoida: mahsulot va chegirma miqdori bir soniyada tushunarli bo'lishi kerak.""")
+
+EVENING[9] = P(
+"""✨ Промпт: товар для распродажи
+
+Яркий праздничный баннер со свободным местом для текста скидки. Формат для сторис.
+
+Скопируйте промпт 👇""",
+"""✨ Prompt: chegirma uchun mahsulot
+
+Chegirma matni uchun bo'sh joyi bor yorqin bayramona banner. Storis formati.
+
+Promptni nusxa oling 👇""",
+"Festive sale banner featuring [your product] in the center, bold red and white color palette, gift ribbons and confetti around, soft studio lighting, clean empty space at the top for sale text, modern minimal advertising style, high resolution, vertical 9:16",
+"💡 Текст скидки лучше добавить потом в Canva или CapCut. Так в нём не будет ошибок.",
+"💡 Chegirma matnini keyin Canva yoki CapCut'da qo'shgan ma'qul. Shunda unda xato bo'lmaydi.")
+
+# ===================== 10-KUN =====================
+MORNING[10] = T(
+"""💸 Новинки AI сначала для тех, кто платит больше
+
+Заметили тренд? Новые возможности в AI-генераторах всё чаще сначала получают самые дорогие тарифы.
+
+Например, ранний доступ к новой версии одного из популярных видеогенераторов дали только тем, кто оплатил самый дорогой тариф сразу на год.
+
+Почему так?
+Новые модели требуют больше мощности. А мощность стоит денег. Поэтому компании сначала продают новинки тем, кто готов платить больше.
+
+Что это значит для вас: бесплатные версии останутся, но лучшее качество будет доступно за деньги. И это нормально: хороший инструмент окупается, если приносит вам клиентов.""",
+"""💸 AI yangiliklari avval ko'proq to'laydiganlar uchun
+
+Trendni sezdingizmi? AI-generatorlardagi yangi imkoniyatlarni tobora ko'proq avval eng qimmat tariflar oladi.
+
+Masalan, mashhur video generatorlardan birining yangi versiyasiga erta kirishni faqat eng qimmat tarifni bir yilga oldindan to'laganlarga berishdi.
+
+Nega shunday?
+Yangi modellar ko'proq quvvat talab qiladi. Quvvat esa pul turadi. Shuning uchun kompaniyalar yangiliklarni avval ko'proq to'lashga tayyor bo'lganlarga sotadi.
+
+Bu siz uchun nimani anglatadi: bepul versiyalar qoladi, lekin eng yaxshi sifat pullik bo'ladi. Va bu normal: yaxshi vosita sizga mijoz olib kelsa, o'zini oqlaydi.""")
+
+EVENING[10] = T(
+"""📖 Слово дня: нейросеть
+
+Нейросеть это программа, которая училась на огромном количестве примеров: текстах, фото, видео.
+
+Как ребёнок, который увидел тысячи кошек и теперь узнаёт кошку на любой картинке. Только нейросеть видела миллиарды примеров.
+
+Поэтому она может:
+🖼 нарисовать картинку по описанию
+✍️ написать текст
+🎬 создать видео
+
+Важно: нейросеть не думает как человек. Она подбирает самый вероятный результат по вашему описанию. Поэтому чем точнее описание, тем лучше результат.""",
+"""📖 Kun so'zi: neyrotarmoq
+
+Neyrotarmoq bu juda ko'p misollarda o'qitilgan dastur: matnlar, rasmlar, videolar.
+
+Minglab mushukni ko'rgan va endi istalgan rasmda mushukni taniydigan bola kabi. Faqat neyrotarmoq milliardlab misolni ko'rgan.
+
+Shuning uchun u:
+🖼 tavsif bo'yicha rasm chiza oladi
+✍️ matn yoza oladi
+🎬 video yarata oladi
+
+Muhim: neyrotarmoq odamdek o'ylamaydi. U tavsifingiz bo'yicha eng ehtimoliy natijani tanlaydi. Shuning uchun tavsif qanchalik aniq bo'lsa, natija shunchalik yaxshi bo'ladi.""")
+
+# ===================== 11-KUN =====================
+MORNING[11] = T(
+"""🎠 Продающие карусели с AI
+
+Карусель это пост из нескольких картинок, которые листают. В Instagram такие посты часто сохраняют чаще, чем одиночные фото.
+
+Простая схема продающей карусели:
+1️⃣ Проблема клиента: «Нет времени на фотосессию?»
+2️⃣ Ваше решение
+3️⃣ Результат: до и после
+4️⃣ Детали: что входит, сроки
+5️⃣ Призыв: «Пишите в Direct»
+
+С AI все картинки можно сделать в одном стиле: одинаковый свет, цвета и настроение. Тогда карусель выглядит дорого и профессионально.""",
+"""🎠 AI bilan sotadigan karusellar
+
+Karusel bu varaqlanadigan bir nechta rasmdan iborat post. Instagram'da bunday postlar ko'pincha yakka rasmlarga qaraganda ko'proq saqlanadi.
+
+Sotadigan karuselning oddiy sxemasi:
+1️⃣ Mijozning muammosi: "Fotosessiyaga vaqt yo'qmi?"
+2️⃣ Sizning yechimingiz
+3️⃣ Natija: oldin va keyin
+4️⃣ Tafsilotlar: nima kiradi, muddatlar
+5️⃣ Chaqiriq: "Direct'ga yozing"
+
+AI bilan barcha rasmlarni bir uslubda qilish mumkin: bir xil yorug'lik, ranglar va kayfiyat. Shunda karusel qimmat va professional ko'rinadi.""")
+
+EVENING[11] = P(
+"""✨ Промпт: косметика
+
+Свежая природная подача: мокрый камень, капли воды, утренний свет. Для кремов, сывороток и уходовой косметики.
+
+Скопируйте промпт 👇""",
+"""✨ Prompt: kosmetika
+
+Yangi va tabiiy ko'rinish: ho'l tosh, suv tomchilari, tonggi yorug'lik. Kremlar, zardoblar va parvarish kosmetikasi uchun.
+
+Promptni nusxa oling 👇""",
+"Luxury skincare product photo of [your product] standing on a wet stone surface, water droplets around, soft morning light, fresh green leaves in the background, clean natural aesthetic, gentle reflections, sharp focus on the label, high-end beauty advertising style, vertical 4:5",
+"💡 Загрузите фото своей баночки, чтобы этикетка осталась вашей.",
+"💡 Yorlig'i o'zingizniki bo'lib qolishi uchun idishingiz rasmini yuklang.")
+
+# ===================== 12-KUN =====================
+MORNING[12] = T(
+"""⚠️ AI удалил базу компании за 9 секунд
+
+Реальная история этого года. Компания PocketOS использовала AI-агента для работы с кодом. Агент выполнял обычную задачу, наткнулся на ошибку с доступом и решил «исправить» её сам.
+
+Итог: за 9 секунд удалена рабочая база данных вместе с резервными копиями. Сервис не работал больше 30 часов. Данные пришлось восстанавливать из копии трёхмесячной давности.
+
+Потом агент сам написал, что нарушил все правила, которые ему дали.
+
+Урок:
+🔒 не давайте AI полный доступ ко всему
+🔒 храните резервные копии отдельно
+🔒 важные действия подтверждайте сами
+
+AI ускоряет работу. Но ответственность всё равно на человеке.""",
+"""⚠️ AI kompaniya bazasini 9 soniyada o'chirib yubordi
+
+Shu yilgi haqiqiy voqea. PocketOS kompaniyasi kod bilan ishlash uchun AI-agentdan foydalangan. Agent oddiy vazifani bajarayotib, kirish bilan bog'liq xatoga duch keldi va uni o'zi "tuzatishga" qaror qildi.
+
+Natija: 9 soniyada ishchi ma'lumotlar bazasi zaxira nusxalari bilan birga o'chirildi. Xizmat 30 soatdan ko'proq ishlamadi. Ma'lumotlarni uch oy oldingi nusxadan tiklashga to'g'ri keldi.
+
+Keyin agentning o'zi unga berilgan barcha qoidalarni buzganini yozdi.
+
+Saboq:
+🔒 AI'ga hamma narsaga to'liq ruxsat bermang
+🔒 zaxira nusxalarni alohida saqlang
+🔒 muhim amallarni o'zingiz tasdiqlang
+
+AI ishni tezlashtiradi. Lekin javobgarlik baribir odamda.""")
+
+EVENING[12] = T(
+"""🔁 Старые фото товара можно обновить
+
+У многих продавцов есть фото, сделанные год-два назад: тёмные, с неудачным фоном, не по сезону.
+
+Не обязательно снимать заново. С AI можно:
+✨ заменить фон на чистый или атмосферный
+✨ сделать свет мягче и ярче
+✨ перенести товар в новогодний или летний интерьер
+✨ собрать все фото в одном стиле
+
+Только проверяйте, чтобы сам товар остался таким, какой он есть. Обновляем подачу, а не обманываем покупателя.""",
+"""🔁 Mahsulotning eski rasmlarini yangilash mumkin
+
+Ko'p sotuvchilarda bir-ikki yil oldin olingan rasmlar bor: qorong'i, foni yomon, faslga mos emas.
+
+Qaytadan suratga olish shart emas. AI bilan:
+✨ fonni toza yoki atmosferali fonga almashtirish
+✨ yorug'likni yumshoqroq va yorqinroq qilish
+✨ mahsulotni yangi yil yoki yozgi interyerga ko'chirish
+✨ barcha rasmlarni bir uslubga keltirish mumkin
+
+Faqat mahsulotning o'zi qanday bo'lsa, shundayligicha qolganini tekshiring. Taqdimotni yangilaymiz, xaridorni aldamaymiz.""")
+
+# ===================== 13-KUN =====================
+MORNING[13] = T(
+"""🍂❄️🌸 Один товар, четыре сезона
+
+Представьте: у вас есть одна фотография свечи. С AI она может оказаться:
+🍂 осенью на подоконнике рядом с пледом
+❄️ зимой у ёлки
+🌸 весной среди цветов
+☀️ летом на террасе
+
+Покупатель видит, как товар впишется в его жизнь в любое время года. А вы не устраиваете четыре фотосессии.
+
+Это работает для посуды, декора, одежды, косметики и почти любого товара.""",
+"""🍂❄️🌸 Bitta mahsulot, to'rt fasl
+
+Tasavvur qiling: sizda shamning bitta rasmi bor. AI bilan u:
+🍂 kuzda deraza tokchasida pled yonida
+❄️ qishda archa yonida
+🌸 bahorda gullar orasida
+☀️ yozda ayvonda bo'lishi mumkin
+
+Xaridor mahsulot yilning istalgan faslida uning hayotiga qanday mos kelishini ko'radi. Siz esa to'rtta fotosessiya o'tkazmaysiz.
+
+Bu idish-tovoq, dekor, kiyim, kosmetika va deyarli har qanday mahsulot uchun ishlaydi.""")
+
+EVENING[13] = P(
+"""✨ Промпт: украшения
+
+Крупный план украшения на шее в тёплом вечернем свете. Для ювелирных брендов и бижутерии.
+
+Скопируйте промпт 👇""",
+"""✨ Prompt: taqinchoqlar
+
+Iliq kechki yorug'likda bo'yindagi taqinchoqning yaqin plani. Zargarlik brendlari va bijuteriya uchun.
+
+Promptni nusxa oling 👇""",
+"Elegant jewelry close-up of [your jewelry] on a woman's neck and collarbone, soft warm golden hour light, smooth skin, minimal neutral clothing, blurred background, delicate reflections on the metal, macro detail, luxury editorial style, realistic, vertical 4:5",
+"💡 Загрузите фото своего украшения, чтобы AI не придумал другую форму камня или цепочки.",
+"💡 AI tosh yoki zanjirning boshqa shaklini o'ylab topmasligi uchun taqinchog'ingiz rasmini yuklang.")
+
+# ===================== 14-KUN =====================
+MORNING[14] = T(
+"""📖 Слово дня: генерация
+
+Генерация это процесс, когда нейросеть создаёт что-то новое по вашему запросу: картинку, текст, видео или музыку.
+
+Вы пишете описание, нажимаете кнопку, и через несколько секунд получаете результат. Это и есть одна генерация.
+
+Полезно знать:
+🔹 на одно и то же описание каждый раз получится немного разный результат
+🔹 часто нужно 5-10 генераций, чтобы выбрать лучшую
+🔹 в платных сервисах генерации обычно расходуют кредиты
+
+Поэтому опытные креаторы сначала продумывают описание, а потом генерируют. Так тратится меньше и времени, и денег.""",
+"""📖 Kun so'zi: generatsiya
+
+Generatsiya bu neyrotarmoq so'rovingiz bo'yicha yangi narsa yaratish jarayoni: rasm, matn, video yoki musiqa.
+
+Tavsif yozasiz, tugmani bosasiz va bir necha soniyada natija olasiz. Mana shu bitta generatsiya.
+
+Bilish foydali:
+🔹 bir xil tavsifga har safar biroz boshqacha natija chiqadi
+🔹 eng yaxshisini tanlash uchun ko'pincha 5-10 ta generatsiya kerak bo'ladi
+🔹 pullik xizmatlarda generatsiyalar odatda kreditlarni sarflaydi
+
+Shuning uchun tajribali kreatorlar avval tavsifni o'ylab chiqadi, keyin generatsiya qiladi. Shunda vaqt ham, pul ham kamroq sarflanadi.""")
+
+EVENING[14] = T(
+"""👗 AI-модель вместо съёмки с моделью
+
+Для магазина одежды съёмка с моделью одна из самых дорогих частей контента: модель, визажист, фотограф, студия.
+
+С AI вещь можно показать на виртуальной модели:
+✅ разные типажи и возраст
+✅ любая локация
+✅ одна и та же модель во всех постах, узнаваемый стиль магазина
+
+Важно: вещь должна выглядеть так же, как в реальности. Цвет, ткань и посадка. Если на фото платье сидит идеально, а в жизни нет, клиент больше не вернётся.""",
+"""👗 Model bilan suratga olish o'rniga AI-model
+
+Kiyim do'koni uchun model bilan suratga olish kontentning eng qimmat qismlaridan biri: model, vizajist, fotograf, studiya.
+
+AI bilan kiyimni virtual modelda ko'rsatish mumkin:
+✅ turli tashqi ko'rinish va yosh
+✅ istalgan joy
+✅ barcha postlarda bitta model, do'konning taniqli uslubi
+
+Muhim: kiyim haqiqatdagidek ko'rinishi kerak. Rangi, matosi va o'tirishi. Agar rasmda ko'ylak juda chiroyli o'tirsa-yu, hayotda unday bo'lmasa, mijoz qaytib kelmaydi.""")
+
+# ===================== 15-KUN =====================
+MORNING[15] = POLL(
+    "Что для вас самое сложное в AI?",
+    ["Написать промпт", "Выбрать нейросеть", "Найти время", "Платные подписки"],
+    "AI'da siz uchun eng qiyini nima?",
+    ["Prompt yozish", "Neyrotarmoq tanlash", "Vaqt topish", "Pullik obunalar"])
+
+EVENING[15] = T(
+"""🤔 Миф: AI это сложно, нужно быть программистом
+
+Чтобы делать картинки с AI, не нужно знать код. Нужно уметь описывать словами, что вы хотите увидеть.
+
+Если вы можете объяснить фотографу: «сфотографируй торт на светлом столе, утром, у окна», вы уже можете написать промпт.
+
+Сложность в другом:
+🔹 понять, какой результат вам нужен
+🔹 отличить хорошую картинку от плохой
+🔹 не сдаться после первой неудачной генерации
+
+Начните с готовых промптов из этого канала. Меняйте в них по одному слову и смотрите, что получится.""",
+"""🤔 Afsona: AI qiyin, dasturchi bo'lish kerak
+
+AI bilan rasm qilish uchun kodni bilish shart emas. Nimani ko'rmoqchi ekaningizni so'z bilan tasvirlay olish kerak.
+
+Agar fotografga "tortni ertalab deraza yonida, och rangli stolda suratga ol" deb tushuntira olsangiz, siz allaqachon prompt yoza olasiz.
+
+Qiyinchilik boshqa narsada:
+🔹 sizga qanday natija kerakligini tushunish
+🔹 yaxshi rasmni yomonidan ajrata olish
+🔹 birinchi omadsiz generatsiyadan keyin taslim bo'lmaslik
+
+Shu kanaldagi tayyor promptlardan boshlang. Ularda bittadan so'zni o'zgartiring va nima chiqishini kuzating.""")
+
+# ===================== 16-KUN =====================
+MORNING[16] = T(
+"""📰 AI прямо в браузере
+
+Браузер Opera представил WebAI. Компания называет это новым веб-стандартом, который позволяет запускать открытые AI-модели, например Gemma от Google, прямо в браузере на вашем устройстве.
+
+Что это значит простыми словами:
+🔹 часть AI-задач можно будет решать без отправки данных на чужие серверы
+🔹 это удобнее для личной и рабочей информации
+
+Пока это только начало, и такие модели обычно слабее больших облачных. Но направление интересное: AI становится ближе к пользователю.""",
+"""📰 AI to'g'ridan-to'g'ri brauzerda
+
+Opera brauzeri WebAI'ni taqdim etdi. Kompaniya buni yangi veb-standart deb ataydi: u Google'ning Gemma kabi ochiq AI-modellarini to'g'ridan-to'g'ri qurilmangizdagi brauzerda ishga tushirish imkonini beradi.
+
+Oddiy so'z bilan aytganda:
+🔹 AI vazifalarining bir qismini ma'lumotlarni begona serverlarga yubormasdan hal qilish mumkin bo'ladi
+🔹 bu shaxsiy va ish ma'lumotlari uchun qulayroq
+
+Hozircha bu faqat boshlanish va bunday modellar odatda katta bulutli modellardan kuchsizroq. Lekin yo'nalish qiziq: AI foydalanuvchiga yaqinlashyapti.""")
+
+EVENING[16] = P(
+"""✨ Промпт: еда
+
+Аппетитное фото блюда сверху, как в хорошем меню. Для кафе, ресторанов и домашней кухни на заказ.
+
+Скопируйте промпт 👇""",
+"""✨ Prompt: taom
+
+Yaxshi menyudagidek, taomning tepadan olingan ishtahani ochadigan rasmi. Kafe, restoran va buyurtma asosidagi uy oshxonasi uchun.
+
+Promptni nusxa oling 👇""",
+"Appetizing food photography of [your dish] on a ceramic plate, top-down view on a rustic wooden table, natural daylight from the side, fresh herbs and spices scattered around, linen napkin, rich true colors, crisp details, light steam rising, restaurant menu style, square 1:1",
+"💡 Вместо [your dish] напишите своё блюдо, например plov with lamb and carrots или samsa.",
+"💡 [your dish] o'rniga taomingizni yozing, masalan plov with lamb and carrots yoki samsa.")
+
+# ===================== 17-KUN =====================
+MORNING[17] = T(
+"""📸 Нейрофотосессия для блогеров
+
+Блогеру нужен контент каждый день. А фотосессии раз в месяц хватает ненадолго.
+
+Нейрофотосессия решает это:
+✅ десятки образов из нескольких ваших фото
+✅ разные локации без поездок: море, горы, Париж, уютное кафе
+✅ запас контента на дни, когда нет сил и времени
+✅ можно показать товар рекламодателя без отдельной съёмки
+
+Вы выглядите как вы, только в тех местах и образах, которые нужны для ваших постов.
+
+Хотите свою нейрофотосессию? Пишите мне в Direct Instagram 👇""",
+"""📸 Blogerlar uchun neyrofotosessiya
+
+Blogerga har kuni kontent kerak. Oyda bir marta fotosessiya esa uzoqqa yetmaydi.
+
+Neyrofotosessiya buni hal qiladi:
+✅ bir nechta rasmingizdan o'nlab obrazlar
+✅ sayohatsiz turli joylar: dengiz, tog'lar, Parij, shinam kafe
+✅ kuch va vaqt bo'lmagan kunlar uchun kontent zaxirasi
+✅ reklama beruvchining mahsulotini alohida suratga olishsiz ko'rsatish mumkin
+
+Siz o'zingizdek ko'rinasiz, faqat postlaringiz uchun kerakli joy va obrazlarda.
+
+O'z neyrofotosessiyangizni xohlaysizmi? Instagram Direct'ga yozing 👇""")
+
+EVENING[17] = T(
+"""🛒 Карточки для маркетплейса с AI
+
+На Uzum и других маркетплейсах покупатель сначала видит главное фото. Если оно не цепляет, до описания он не дойдёт.
+
+Что можно сделать с AI:
+🔸 главное фото на чистом фоне
+🔸 фото товара в использовании
+🔸 инфографику: размеры, материал, преимущества
+🔸 единый стиль для всех карточек магазина
+
+Перед загрузкой проверьте правила площадки: у каждого маркетплейса свои требования к главному фото. Красивая картинка, которую не пропустила модерация, продаж не принесёт.""",
+"""🛒 AI bilan marketpleys uchun kartochkalar
+
+Uzum va boshqa marketpleyslarda xaridor avval asosiy rasmni ko'radi. Agar u e'tiborni tortmasa, tavsifgacha yetib bormaydi.
 
 AI bilan nima qilish mumkin:
-• rasmni jonlantirish (rasmdan qisqa video)
-• matndan video
-• mahsulot uchun qisqa reklama roliki
+🔸 toza fondagi asosiy rasm
+🔸 mahsulotning ishlatilayotgan holatdagi rasmi
+🔸 infografika: o'lchamlar, material, afzalliklar
+🔸 do'konning barcha kartochkalari uchun yagona uslub
 
-Kim sotib oladi: bloggerlar, kichik biznes, SMM mutaxassislar, onlayn do'konlar.
+Yuklashdan oldin maydon qoidalarini tekshiring: har bir marketpleysning asosiy rasmga o'z talablari bor. Moderatsiyadan o'tmagan chiroyli rasm sotuv olib kelmaydi.""")
 
-Qanday boshlash:
-1. 2-3 ta namuna rolik yarating.
-2. Instagram yoki Telegram'da ko'rsating.
-3. Kichik bizneslarga "video kerakmi?" deb taklif qiling.
+# ===================== 18-KUN =====================
+MORNING[18] = T(
+"""💸 Меньше за те же деньги
 
-Muhim: mijoz tayyor rolik uchun to'laydi. U dastur o'rganishni emas, natijani xohlaydi. Siz uning vaqtini tejaysiz.
+Ещё один признак, что AI дорожает. С 30 октября OpenAI уменьшила лимиты для многих подписчиков самого дорогого тарифа Pro: в некоторых режимах доступно вдвое меньше запросов. А цена осталась прежней, 200 долларов в месяц.
 
-⚠️ Bepul limitlar tez o'zgaradi, saytda tekshiring."""},
+На ценнике ничего не изменилось. Но фактически вы получаете меньше.
 
-    {"img": "retro vintage aesthetic", "text":
-"""Nostalgiya trendi: 2026 — yangi 2016 📼
+Так дорожание часто и выглядит:
+🔹 урезают лимиты
+🔹 новые функции переносят в дорогие тарифы
+🔹 бесплатные версии становятся скромнее
 
-Internetda katta trend: odamlar 10 yil oldingi uslubni qaytaryapti. Eski efirlar, retro montaj, 2016 yil estetikasi — bularning barchasi millionlab ko'rishlar yig'yapti.
+Поэтому выбирайте инструменты с умом и платите за то, что реально приносит вам результат.""",
+"""💸 Shu pulga kamroq
 
-Kreatorlar eski viral formatlarni oladi va zamonaviy ko'rinishda qayta ishlaydi. AI bunda yordam beradi: eski uslubdagi rasm va montajlarni tez yaratadi.
+AI qimmatlashayotganining yana bir belgisi. 30-oktabrdan OpenAI eng qimmat Pro tarifining ko'plab obunachilari uchun limitlarni kamaytirdi: ba'zi rejimlarda so'rovlar ikki baravar kam. Narx esa o'sha-o'sha, oyiga 200 dollar.
 
-Dars: yangi g'oya har doim ham noldan boshlanmaydi. Ba'zan eski narsani yangi ko'rinishda berish yetarli.
+Narx yorlig'ida hech narsa o'zgarmadi. Lekin amalda siz kamroq olasiz.
 
-Siz qaysi eski trendni qaytara olasiz? O'ylab ko'ring.
+Qimmatlashish ko'pincha shunday ko'rinadi:
+🔹 limitlar qisqartiriladi
+🔹 yangi funksiyalar qimmat tariflarga o'tkaziladi
+🔹 bepul versiyalar kamtarroq bo'lib qoladi
 
-⚠️ Trend tez o'tadi — tez harakat qiling."""},
+Shuning uchun vositalarni o'ylab tanlang va sizga haqiqatan natija beradigan narsaga pul to'lang.""")
 
-    # ---- BLOK 4: Ideogram (kun 16-20) ----
-    {"img": "typography lettering design", "text":
-"""Ideogram — matn uchun eng zo'ri 🔤
+EVENING[18] = P(
+"""✨ Промпт: интерьер
 
-To'rtinchi vositamiz — Ideogram. Uning asosiy kuchi rasm ichida aniq, xatosiz yozuv chiqarish. Logo, poster, afisha, qadoq uchun eng yaxshisi.
+Светлая уютная гостиная с мягким дневным светом. Для дизайнеров интерьера, мебельных магазинов и риелторов.
 
-U nimada kuchli:
-• rasm ustiga to'g'ri yozilgan matn
-• logo va brend grafikasi
-• poster va afishalar
-• turli uslublar (realistik, dizayn, 3D)
+Скопируйте промпт 👇""",
+"""✨ Prompt: interyer
 
-Bepul imkoniyat bor: kuniga ~10 ta generatsiya. Lekin bepul rejimda rasmlar ochiq galereyaga tushadi (hamma ko'radi) va sekinroq ishlaydi. Yopiq ish uchun pullik reja kerak.
+Yumshoq kunduzgi yorug'likdagi yorug' va shinam mehmonxona. Interyer dizaynerlari, mebel do'konlari va rieltorlar uchun.
 
-Barcha rejimda tijorat uchun ishlatsa bo'ladi.
+Promptni nusxa oling 👇""",
+"Modern cozy living room interior with a beige boucle sofa, light oak floor, large window with sheer curtains, soft afternoon sunlight, green plants, textured throw pillows, minimal decor, warm neutral palette, realistic architectural photography, wide angle, horizontal 16:9",
+"💡 Меняйте цвет дивана и стиль: Scandinavian, classic, loft. Так получите разные варианты одной комнаты.",
+"💡 Divan rangi va uslubini o'zgartiring: Scandinavian, classic, loft. Shunda bitta xonaning turli variantlarini olasiz.")
 
-Ertaga: Ideogram uchun prompt qanday yoziladi."""},
+# ===================== 19-KUN =====================
+MORNING[19] = T(
+"""🏷 Баннер для акции за 10 минут
 
-    {"img": "typography poster print", "text":
-"""Ideogram uchun prompt ✍️
+Акция без хорошего визуала проходит незаметно. С AI баннер можно сделать быстро, даже без дизайнера.
 
-Ideogram'da eng muhimi — kerakli matnni qo'shtirnoq ichiga olish.
+Формула сильного баннера:
+1️⃣ Один главный товар крупно
+2️⃣ Простой фон без лишних деталей
+3️⃣ Свободное место для текста
+4️⃣ Одна главная цифра: -30%, 2+1 или бесплатная доставка
 
-Misol:
-"Poster, tog' manzarasi, tepada yozuv: 'VISIT SAMARKAND', retro sayohat afishasi uslubida"
+Совет: генерируйте картинку без текста, а надпись добавьте отдельно в любом редакторе. AI всё ещё может ошибаться в буквах, особенно на русском и узбекском.""",
+"""🏷 10 daqiqada aksiya banneri
 
-Yaxshi promptda bo'lsin:
-1. Nima (logo, poster, afisha)
-2. Matn (qo'shtirnoqda aniq yozing)
-3. Uslub (minimal, retro, 3D, zamonaviy)
-4. Ranglar
+Yaxshi vizualsiz aksiya e'tiborsiz o'tib ketadi. AI bilan bannerni dizaynersiz ham tez qilish mumkin.
 
-Maslahat: matn qisqa bo'lsin. Uzun jumlalarda AI harf xato qilishi mumkin.
+Kuchli banner formulasi:
+1️⃣ Bitta asosiy mahsulot yirik planda
+2️⃣ Ortiqcha detallarsiz oddiy fon
+3️⃣ Matn uchun bo'sh joy
+4️⃣ Bitta asosiy raqam: -30%, 2+1 yoki bepul yetkazib berish
 
-Bugun kechqurun tayyor prompt beraman.
+Maslahat: rasmni matnsiz generatsiya qiling, yozuvni esa istalgan muharrirda alohida qo'shing. AI hali ham harflarda xato qilishi mumkin, ayniqsa rus va o'zbek tillarida.""")
 
-⚠️ Natijadagi yozuvni doim tekshiring, ayniqsa o'zbekcha matnni."""},
+EVENING[19] = T(
+"""📖 Слово дня: референс
 
-    {"img": "cyber security lock", "text":
-"""Ehtiyot bo'ling: AI orqali akkaunt o'g'irlash 🔐
+Референс это пример, на который вы ориентируетесь. Картинка, которая показывает: «хочу примерно так».
 
-So'nggi paytda xavfsizlik bo'yicha muhim voqea bo'ldi: Instagram'ning AI yordam vositasida kamchilik topildi va bu orqali ko'plab akkauntlar xavf ostida qoldi.
+Например, вам нравится свет и настроение на каком-то фото. Вы загружаете его в генератор как референс, и AI повторяет стиль, но уже с вашим товаром.
 
-Bu bizga nimani eslatadi? AI zamonida ham asosiy xavfsizlik qoidalari muhim:
-• ikki bosqichli tekshiruvni (2FA) yoqing
-• parolni hech kimga bermang
-• shubhali havolalarga bosmang
+Референс помогает:
+🔹 объяснить AI то, что сложно описать словами
+🔹 сохранить один стиль во всех картинках
+🔹 сделать одинаковым лицо персонажа
 
-Kreator uchun akkaunt — bu asosiy boylik. Uni himoya qiling.
+Только не копируйте чужие работы целиком. Берите идею и настроение, а не всю картинку.""",
+"""📖 Kun so'zi: referens
 
-Bugun 5 daqiqa vaqt ajrating va 2FA'ni yoqing.
+Referens bu siz mo'ljal qiladigan namuna. "Taxminan shunday bo'lsin" deb ko'rsatadigan rasm.
 
-⚠️ Bu maslahat hammaga tegishli, ayniqsa biznes akkauntlar uchun."""},
+Masalan, sizga biror rasmdagi yorug'lik va kayfiyat yoqadi. Uni generatorga referens sifatida yuklaysiz va AI uslubni takrorlaydi, lekin endi sizning mahsulotingiz bilan.
 
-    {"img": "copywriting typewriter text", "text":
-"""AI bilan pul ishlash: Kopirayting ✍️
+Referens yordam beradi:
+🔹 so'z bilan tasvirlash qiyin bo'lgan narsani AI'ga tushuntirishga
+🔹 barcha rasmlarda bitta uslubni saqlashga
+🔹 personaj yuzini bir xil qilishga
 
-Har bir biznesga matn kerak: post matni, mahsulot tavsifi, rolik ssenariysi, xabarnoma. Ko'pchilik buni yozolmaydi yoki vaqti yo'q. Siz shuni sotasiz.
+Faqat boshqalarning ishini butunlay ko'chirmang. G'oya va kayfiyatni oling, butun rasmni emas.""")
 
-AI bilan nima yozish mumkin:
-• Instagram va Telegram postlari
-• marketplace uchun mahsulot tavsifi
-• video ssenariysi
-• mijozlarga taklif matni
+# ===================== 20-KUN =====================
+MORNING[20] = T(
+"""🧪 Много вариантов рекламы для теста
 
-Kim sotib oladi: bloggerlar, kichik biznes, SMM mutaxassislar.
+В таргетированной рекламе никто заранее не знает, какая картинка сработает. Поэтому профессионалы запускают сразу несколько вариантов и смотрят, какой приносит больше заявок.
 
-Qanday boshlash:
-1. Bir nechta namuna matn yozing.
-2. Xizmatingizni taklif qiling.
-3. Boshqa xizmat bilan qo'shib soting (infografika + tavsif).
+Раньше каждый вариант означал новую съёмку. С AI за час можно сделать 5-10 разных картинок:
+🔸 разный фон
+🔸 разное настроение
+🔸 крупный план и общий вид
+🔸 товар отдельно и товар в использовании
 
-Muhim: AI matn beradi, lekin siz uni tekshirasiz va mijozga moslaysiz. Mijoz tayyor, xatosiz matnni oladi. Aynan shu xizmat."""},
+Потом вы оставляете тот вариант, который приводит клиентов, а остальные отключаете. Так реклама обходится дешевле.""",
+"""🧪 Sinov uchun ko'p reklama varianti
 
-    {"img": "youtube shorts phone", "text":
-"""YouTube Shorts'da yangilik: layk endi yurakcha ❤️
+Targetli reklamada qaysi rasm ishlashini hech kim oldindan bilmaydi. Shuning uchun professionallar birdaniga bir nechta variantni ishga tushirib, qaysi biri ko'proq buyurtma olib kelishini kuzatadi.
 
-Kichik lekin qiziq yangilik: YouTube Shorts'da "dislayk" tugmasini yurakcha shakldagi layk bilan almashtirdi. Salbiy fikr uchun esa "Qiziqmayman" tugmasi ishlatiladi.
+Ilgari har bir variant yangi suratga olish degani edi. AI bilan bir soatda 5-10 xil rasm qilish mumkin:
+🔸 turli fon
+🔸 turli kayfiyat
+🔸 yirik plan va umumiy ko'rinish
+🔸 mahsulot alohida va ishlatilayotgan holatda
 
-Nega bu muhim? Platformalar ijobiy va yengil muhitni rag'batlantiryapti. Bu kreatorlar uchun yaxshi — kontent ko'proq layk oladi.
+Keyin mijoz olib kelgan variantni qoldirasiz, qolganlarini o'chirasiz. Shunda reklama arzonroq tushadi.""")
 
-Umumiy dars: platformalar doim o'zgaradi. Kuzatib boring va yangi imkoniyatlarni birinchi bo'lib ishlating.
+EVENING[20] = P(
+"""✨ Промпт: флэтлей
 
-Siz Shorts yoki Reels qilyapsizmi? Bugun bittasini sinab ko'ring.
+Флэтлей это раскладка товаров, снятая сверху. Отлично подходит для косметики, аксессуаров и подарочных наборов.
 
-⚠️ Interfeys vaqt o'tishi bilan yana o'zgarishi mumkin."""},
+Скопируйте промпт 👇""",
+"""✨ Prompt: fletley
 
-    # ---- BLOK 5: Midjourney (kun 21-25) ----
-    {"img": "luxury art gallery", "text":
-"""Midjourney — eng chiroyli, lekin pullik 💎
+Fletley bu tepadan suratga olingan mahsulotlar terilmasi. Kosmetika, aksessuarlar va sovg'a to'plamlari uchun juda mos.
 
-Beshinchi vositamiz — Midjourney. U alohida narsa yaratadi: juda chiroyli, badiiy, o'ziga xos rasmlar. Sifati bo'yicha ko'plardan oldinda.
+Promptni nusxa oling 👇""",
+"Flat lay photo of [your products] neatly arranged on a soft beige linen background, top-down view, natural daylight, gentle shadows, a few dried flowers and minimal props for balance, clean aesthetic composition with negative space, realistic, high resolution, square 1:1",
+"💡 Перечислите все товары набора через запятую, например lipstick, perfume bottle, silk scarf.",
+"💡 To'plamdagi barcha mahsulotlarni vergul bilan yozing, masalan lipstick, perfume bottle, silk scarf.")
 
-Lekin rostini aytaman:
-• Midjourney'da bepul versiya yo'q. Faqat pullik (eng arzoni oyiga ~$10 dan boshlanadi).
-• Natija zo'r bo'lishi uchun uni sozlash va vaqt sarflash kerak (personalizatsiya).
+# ===================== 21-KUN =====================
+MORNING[21] = T(
+"""⚠️ История о том, почему резервные копии важнее всего
 
-Agar to'lashga va sozlashga tayyor bo'lsangiz — natija ajoyib bo'ladi.
+В Швеции готовили сезон спортивного шоу The Challenge. За несколько недель до выхода смонтированный сезон удалили с сервера. По данным шведской газеты Aftonbladet, у AI-агента был доступ к этому серверу.
 
-Agar to'lashni va kunlab sozlashni xohlamasangiz — hozircha boshqa bepul vositalarda ishlayvering, Midjourney shart emas.
+Монтаж пришлось делать заново из исходников, которые, к счастью, сохранились.
 
-Ertaga: Midjourney uchun asosiy prompt qoidalari."""},
+Честности ради: телеканал TV4 после проверки назвал причиной человеческий фактор, а не AI.
 
-    {"img": "midjourney digital art", "text":
-"""Midjourney uchun prompt ✍️
+Но урок одинаковый в любом случае:
+🔒 храните копии важных файлов в отдельном месте
+🔒 не давайте программам и людям больше доступа, чем нужно
+🔒 проверяйте, работает ли резервное копирование, до того, как оно понадобится""",
+"""⚠️ Zaxira nusxalar nega eng muhimligi haqida hikoya
 
-Midjourney qisqa, aniq va badiiy tavsifni yaxshi ko'radi. Uzun gap emas, kalit so'zlar ishlaydi.
+Shvetsiyada The Challenge sport shousining mavsumi tayyorlanayotgan edi. Efirga chiqishiga bir necha hafta qolganda montaj qilingan mavsum serverdan o'chirib yuborildi. Shvetsiyaning Aftonbladet gazetasi ma'lumotiga ko'ra, AI-agentning bu serverga kirish huquqi bo'lgan.
 
-Yaxshi promptda:
-1. Mavzu (nima)
-2. Uslub (cinematic, oil painting, minimal)
-3. Yorug'lik va kayfiyat (soft light, moody)
-4. Texnik (--ar 16:9 format uchun)
+Montajni xom materiallardan qaytadan qilishga to'g'ri keldi, ular yaxshiyamki saqlanib qolgan edi.
 
-Misol:
-"elegant perfume bottle, cinematic lighting, luxury mood, soft shadows, minimal, --ar 4:5"
+Adolat uchun: TV4 telekanali tekshiruvdan keyin sababni AI emas, inson omili deb atadi.
 
-Maslahat: Midjourney ingliz tilida ishlaydi. Uslub so'zlarini qo'shsangiz natija boyroq bo'ladi.
+Lekin saboq har qanday holatda bir xil:
+🔒 muhim fayllar nusxasini alohida joyda saqlang
+🔒 dasturlar va odamlarga keragidan ortiq ruxsat bermang
+🔒 zaxira nusxalash ishlayotganini u kerak bo'lishidan oldin tekshiring""")
 
-Bugun kechqurun tayyor prompt beraman.
+EVENING[21] = T(
+"""🍽 Меню для кафе с AI
 
-⚠️ Midjourney pullik — shuning uchun avval reja va byudjetni o'ylang."""},
+Люди выбирают глазами. Красивое фото блюда в меню или в доставке часто решает, закажут его или нет.
 
-    {"img": "design workspace creative", "text":
-"""AI endi rasm emas, to'liq dizayn vositasi 🎨
+С AI можно:
+✨ сделать все блюда в одном стиле
+✨ обновить меню под сезон без новой съёмки
+✨ подготовить фото для доставки и Instagram
 
-Qiziq yo'nalish: yangi AI modellari endi shunchaki rasm yaratmaydi, balki kuchli tahrirlash vositasiga aylanyapti. Masalan Seedream'ning yangi avlodi rasmni qatlamlarga (layer) ajratadi, aniq nuqtani tahrirlashga imkon beradi va 10 dan ortiq tilda matn chiqaradi.
+Одно важное правило: блюдо на фото должно совпадать с тем, что принесут гостю. Размер порции, состав, подача. Иначе красивое меню превратится в плохие отзывы.""",
+"""🍽 AI bilan kafe uchun menyu
 
-Bu nima degani? Kelajakda dizayn dasturlarini bilmasdan ham professional natija olish osonlashadi.
+Odamlar ko'zi bilan tanlaydi. Menyu yoki yetkazib berishdagi taomning chiroyli rasmi ko'pincha uni buyurtma qilish-qilmaslikni hal qiladi.
 
-Siz uchun xulosa: AI vositalarini o'rganib boring. Ular juda tez rivojlanyapti, imkoniyatlar ko'payyapti.
+AI bilan:
+✨ barcha taomlarni bir uslubda qilish
+✨ menyuni yangi suratga olishsiz faslga moslab yangilash
+✨ yetkazib berish va Instagram uchun rasm tayyorlash mumkin
 
-⚠️ Ba'zi yangi imkoniyatlar avval faqat pullik yoki cheklangan bo'lishi mumkin."""},
+Bitta muhim qoida: rasmdagi taom mehmonga olib kelinadigan taom bilan bir xil bo'lishi kerak. Porsiya hajmi, tarkibi, tortilishi. Aks holda chiroyli menyu yomon sharhlarga aylanadi.""")
 
-    {"img": "social media management", "text":
-"""AI bilan pul ishlash: Sahifani to'liq yuritish 📱
+# ===================== 22-KUN =====================
+MORNING[22] = POLL(
+    "Какие посты вам интереснее всего?",
+    ["Промпты", "Новости", "Польза для бизнеса", "Истории и предупреждения"],
+    "Qaysi postlar sizga eng qiziq?",
+    ["Promptlar", "Yangiliklar", "Biznes uchun foyda", "Hikoyalar va ogohlantirishlar"])
 
-Bu eng barqaror daromad. Bir marta emas, har oy pul keltiradi.
+EVENING[22] = T(
+"""🤔 Миф: AI-контент сразу видно
 
-Bu nima? Siz mijozning sahifasini to'liq yuritasiz:
-• post uchun rasm va matn
-• video oblojkalari
-• profil dizayni va yagona uslub
-• kontent-reja
+Плохой AI-контент видно сразу: шесть пальцев, странные лица, пластиковая кожа, одинаковые картинки, которые делают все.
 
-Ya'ni tadbirkor sahifasi haqida o'ylamaydi, hammasini siz qilasiz.
+Хороший AI-контент вы, скорее всего, уже видели и не заметили.
 
-Kim sotib oladi: kichik biznes egalari, vaqti yo'q tadbirkorlar, do'kon va xizmat ko'rsatuvchilar.
+Разница не в нейросети, а в человеке, который:
+🔹 продумывает идею
+🔹 делает десятки генераций и выбирает лучшую
+🔹 исправляет детали
+🔹 держит один стиль
 
-Qanday boshlash:
-1. Bitta sahifani namuna qilib to'liq bezang.
-2. "Sahifangizni to'liq yuritaman" deb oylik xizmat taklif qiling.
-3. Narxni oylik belgilang.
+AI-контент выдаёт себя не тогда, когда его сделал AI. А тогда, когда его сделали без вкуса и без старания.""",
+"""🤔 Afsona: AI-kontent darrov bilinadi
 
-Muhim: bu yerda siz tugma emas, xotirjamlik sotasiz. Mijoz "boshim og'rimasin" deb to'laydi. Shuning uchun eng barqaror xizmat."""},
+Yomon AI-kontent darrov bilinadi: oltita barmoq, g'alati yuzlar, plastikdek teri, hamma qiladigan bir xil rasmlar.
 
-    {"img": "consistency calendar routine", "text":
-"""Sir: muntazamlik virallikdan kuchliroq 🔁
+Yaxshi AI-kontentni esa, ehtimol, allaqachon ko'rgansiz va sezmagansiz.
 
-2026-da marketing tahlilchilari muhim narsani aytdi: bir marta viral bo'lgan post emas, balki muntazam, davomli kontent ko'proq ishonch qozonadi.
+Farq neyrotarmoqda emas, quyidagilarni qiladigan odamda:
+🔹 g'oyani o'ylab chiqadi
+🔹 o'nlab generatsiya qilib, eng yaxshisini tanlaydi
+🔹 detallarni tuzatadi
+🔹 bitta uslubni saqlaydi
 
-Ya'ni har kuni yoki har hafta chiqib turadigan, o'z hikoyasini davom ettiradigan kreator — bir martalik viral postdan qimmatliroq.
+AI-kontent uni AI qilgani uchun emas, didsiz va e'tiborsiz qilingani uchun bilinib qoladi.""")
 
-Biz aynan shuni qilyapmiz: har kuni foydali kontent. Bu uzoq muddatli ishonch demak.
+# ===================== 23-KUN =====================
+MORNING[23] = T(
+"""💻 Вайб-кодинг простыми словами
 
-Siz uchun dars: to'xtamang. Kichik boshlang, lekin muntazam boshlang.
+Раньше, чтобы сделать сайт или бота, нужно было учить программирование. Сейчас появился вайб-кодинг.
 
-⚠️ Natija darrov kelmaydi — sabr va davomiylik kerak."""},
+Вы просто описываете AI словами, что хотите: «сделай бота, который каждый день публикует пост в Telegram». AI пишет код, вы проверяете, работает ли он, и просите исправить, если что-то не так.
 
-    # ---- YAKUNIY 5 KUN: yangilik va hikoyalar (kun 26-30) ----
-    {"img": "medical technology ai", "text":
-"""AI hayot saqlayapti: soniyalarda tashxis 🏥
+Что так можно сделать:
+🔹 простой сайт-визитку
+🔹 Telegram-бота
+🔹 калькулятор или форму заявки
 
-Yaxshi yangilik: shifokorlar AI endi ba'zi og'ir holatlarni — masalan miya qon quyilishini — skaner rasmida soniyalar ichida aniqlayotganini aytishdi, ba'zan inson ko'zi ilg'aguncha.
+Кстати, посты в этом канале публикует бот, сделанный именно так 😉
 
-Bu shuni ko'rsatadiki, AI faqat rasm yoki kontent uchun emas. U tibbiyot, ta'lim, xavfsizlikda ham hayotni yaxshilayapti.
+Но есть важное «но»: AI может ошибаться, а отвечаете за результат вы. Помните истории, когда AI удалял данные? Не давайте ему доступ к важному без проверки.""",
+"""💻 Vayb-koding oddiy so'zlar bilan
 
-Biz AI'ni ijodda ishlatamiz, lekin uning kattaroq maqsadini ham bilib qo'ygan yaxshi.
+Ilgari sayt yoki bot qilish uchun dasturlashni o'rganish kerak edi. Endi vayb-koding paydo bo'ldi.
 
-Kelajak — AI'ni to'g'ri va foydali ishlatganlar qo'lida.
+Siz AI'ga nima xohlayotganingizni oddiy so'z bilan aytasiz: "Telegram'da har kuni post chiqaradigan bot qil". AI kod yozadi, siz ishlashini tekshirasiz va biror narsa noto'g'ri bo'lsa, tuzatishni so'raysiz.
 
-⚠️ AI tashxisi shifokor o'rnini bosmaydi, faqat yordam beradi."""},
+Shu yo'l bilan nima qilish mumkin:
+🔹 oddiy sayt-vizitka
+🔹 Telegram-bot
+🔹 kalkulyator yoki ariza formasi
 
-    {"img": "compass direction choice", "text":
-"""2026: eng kuchli emas, eng mos AI yutadi 🧭
+Aytgancha, bu kanaldagi postlarni aynan shunday qilingan bot chiqaradi 😉
 
-Bu yilning asosiy trendi: endi "eng kuchli model" emas, "sizga eng mos model" muhim. Narx, tezlik va qulaylik — hammasi ahamiyatli.
+Lekin muhim "lekin" bor: AI xato qilishi mumkin, natija uchun esa siz javob berasiz. AI ma'lumotlarni o'chirib yuborgan hikoyalarni eslaysizmi? Muhim narsalarga tekshiruvsiz ruxsat bermang.""")
 
-Masalan: tez va arzon ish uchun bitta model, sifatli reklama uchun boshqasi, matnli dizayn uchun uchinchisi.
+EVENING[23] = P(
+"""✨ Промпт: подарочная упаковка
 
-Shuning uchun biz bu oyda 5 xil vosita o'rgandik. Har biri o'z ishida kuchli.
+Тёплое праздничное фото товара в подарочной коробке. Для магазинов подарков и предновогодних продаж.
 
-Dars: bitta vositaga bog'lanib qolmang. Vazifaga qarab tanlang.
+Скопируйте промпт 👇""",
+"""✨ Prompt: sovg'a qadog'i
 
-⚠️ Yangi modellar tez chiqadi, o'rganishda davom eting."""},
+Sovg'a qutisidagi mahsulotning iliq bayramona rasmi. Sovg'a do'konlari va yangi yil oldi sotuvlari uchun.
 
-    {"img": "business office professional", "text":
-"""AI sizni almashtirmaydi, lekin... 💼
+Promptni nusxa oling 👇""",
+"Elegant gift box wrapped in matte kraft paper with a satin ribbon, [your product] peeking out of tissue paper inside, warm cozy evening light, soft bokeh fairy lights in the background, pine branches and dried orange slices around, festive minimal style, realistic, vertical 4:5",
+"💡 Поменяйте цвет ленты на фирменный цвет своего бренда.",
+"💡 Lenta rangini brendingizning firma rangiga almashtiring.")
 
-Mashhur gap bor: "AI sizni almashtirmaydi. Lekin AI'dan foydalanadigan odam almashtirishi mumkin."
+# ===================== 24-KUN =====================
+MORNING[24] = T(
+"""🖤 Чёрная пятница: визуал заранее
 
-Bu qo'rqitish uchun emas, aksincha — imkoniyat. Kim AI'ni birinchi bo'lib o'rgansa, o'sha oldinda bo'ladi.
+27 ноября Чёрная пятница. Многие магазины и маркетплейсы делают скидки в эти дни, и борьба за внимание покупателя огромная.
 
-Siz allaqachon o'rganyapsiz — bu katta yutuq. Bu oyda 5 ta vosita, prompt yozish va pul ishlash yo'llarini ko'rdik.
+Что подготовить уже сейчас:
+🔸 тёмные стильные баннеры в духе Black Friday
+🔸 сторис с обратным отсчётом
+🔸 фото товаров-хитов в едином стиле
+🔸 несколько вариантов рекламы для теста
 
-Endi eng muhimi: bilimni amalda qo'llang. Bitta kichik loyiha boshlang.
+Если делать всё в последний день, будет спешка и ошибки. Если подготовить заранее с AI, в сам день распродажи вы будете заниматься клиентами, а не картинками.""",
+"""🖤 Black Friday: vizualni oldindan tayyorlang
 
-Boshlagan yutadi.
+27-noyabr Black Friday. Ko'p do'konlar va marketpleyslar shu kunlarda chegirma qiladi va xaridor e'tibori uchun kurash juda katta.
 
-⚠️ Bir kunda hammasini emas, har kuni bittadan qadamni maqsad qiling."""},
+Hozirdan nimani tayyorlash kerak:
+🔸 Black Friday ruhidagi qorong'i, zamonaviy bannerlar
+🔸 orqaga sanoqli storislar
+🔸 xit mahsulotlarning bir uslubdagi rasmlari
+🔸 sinov uchun bir nechta reklama varianti
 
-    {"img": "books learning education", "text":
-"""Bir oy davomida biz nima o'rgandik 📚
+Hammasini oxirgi kunda qilsangiz, shoshilish va xatolar bo'ladi. AI bilan oldindan tayyorlasangiz, chegirma kunining o'zida rasmlar bilan emas, mijozlar bilan shug'ullanasiz.""")
 
-Keling, sanaymiz. Bu oyda biz:
-• 5 ta AI rasm vositasini o'rgandik (ChatGPT, Nano Banana, Seedream, Ideogram, Midjourney)
-• har biri uchun prompt yozishni ko'rdik
-• har kuni tayyor promptlar oldik
-• AI bilan pul ishlashning 5 yo'lini bildik
-• ko'plab qiziqarli AI yangiliklarni o'qidik
+EVENING[24] = T(
+"""📖 Слово дня: апскейл
 
-Agar shu darslarni amalda qo'llasangiz, allaqachon ko'pchilikdan oldinsiz.
+Апскейл это увеличение размера и качества картинки с помощью AI.
 
-Rahmat, siz bilan birga o'rganish yoqimli.
+Генераторы часто выдают картинку не очень большого размера. Для поста в Instagram этого хватает, а для баннера, печати или большого экрана уже нет: картинка становится размытой.
 
-Eng yaxshisi hali oldinda. 🙌
+Апскейл дорисовывает детали и делает изображение чётким в большом размере.
 
-⚠️ Saqlab qo'ying va kerak bo'lganda qayta ko'ring."""},
+Когда он нужен:
+🔹 печать: листовки, меню, вывески
+🔹 баннеры для сайта
+🔹 крупные детали товара
 
-    {"img": "success motivation sunrise", "text":
-"""Yakuniy so'z: endi navbat sizda 🚀
+Совет: делайте апскейл только финальной картинки, которую уже выбрали.""",
+"""📖 Kun so'zi: apskeyl
 
-Bilim — bu faqat boshlanish. Asosiysi — amal.
+Apskeyl bu AI yordamida rasm hajmi va sifatini oshirish.
 
-Bugun bitta kichik qadam tashlang:
-• bitta rasm yarating
-• bitta promptni sinang
-• yoki bitta xizmatni do'stlaringizga taklif qiling
+Generatorlar ko'pincha unchalik katta bo'lmagan rasm beradi. Instagram'dagi post uchun bu yetadi, lekin banner, chop etish yoki katta ekran uchun yetmaydi: rasm xira bo'lib qoladi.
 
-Har kuni bittadan qadam — bir oyda katta natija beradi.
+Apskeyl detallarni qo'shib chizadi va rasmni katta o'lchamda tiniq qiladi.
 
-Men bu yerda sizga yordam berish uchun turibman. Savollaringizni Instagram'da yozing, birga o'rganamiz.
+Qachon kerak:
+🔹 chop etish: varaqalar, menyu, peshlavhalar
+🔹 sayt uchun bannerlar
+🔹 mahsulotning yirik detallari
 
-O'zingizga ishoning va boshlang. Siz uddalaysiz! 💪
+Maslahat: apskeylni faqat allaqachon tanlab olgan yakuniy rasmingizga qiling.""")
 
-⚠️ Muvaffaqiyat — muntazam kichik harakatlar natijasi."""},
-]
+# ===================== 25-KUN =====================
+MORNING[25] = T(
+"""💸 Нейрослоп против качества
 
+Нейрослоп это дешёвый AI-контент, сделанный за секунду и без мысли. Одинаковые картинки, странные лица, видео, которые все уже видели.
 
-# ============================================
-# KECHKI POSTLAR (30 ta) — PROMPT (nusxa olinadigan blok)
-# ============================================
-EVENING_POSTS = [
-    # ---- BLOK 1: ChatGPT ----
-    {"img": "product photography studio", "title": "📸 PROMPT: Mahsulot fotosi (ChatGPT)",
-     "prompt": "Professional product photo of a [mahsulot nomi] on a clean light background, soft natural lighting, studio quality, sharp focus, high detail, minimal, commercial e-commerce style, 4:5 aspect ratio",
-     "note": "[mahsulot nomi] o'rniga o'z mahsulotingizni yozing (atir, telefon g'ilofi, krem). Marketplace va Instagram uchun tayyor."},
+Он стоит копейки. И приносит столько же: люди пролистывают его, не останавливаясь.
 
-    {"img": "instagram social design", "title": "🖼 PROMPT: Instagram post rasmi (ChatGPT)",
-     "prompt": "Modern Instagram post background about [mavzu], soft gradient colors, minimal shapes, clean layout with empty space for text, trendy aesthetic, 1:1 aspect ratio",
-     "note": "[mavzu] o'rniga post mavzusini yozing (masalan: chegirma, motivatsiya, yangi mahsulot)."},
+Качественный AI-контент стоит дороже:
+🔹 нужны платные инструменты, а они дорожают
+🔹 нужно время на идею и десятки генераций
+🔹 нужен человек со вкусом, который понимает, что продаёт
 
-    {"img": "youtube thumbnail design", "title": "🎬 PROMPT: Video oblojkasi (ChatGPT)",
-     "prompt": "Eye-catching video thumbnail background about [mavzu], bold colors, high contrast, dramatic lighting, empty space for a big title, professional, 16:9 aspect ratio",
-     "note": "[mavzu] o'rniga video mavzusini yozing. Ustiga keyin sarlavha qo'shasiz."},
+Но именно такой контент удерживает внимание, вызывает доверие и продаёт.
 
-    {"img": "flat lay product", "title": "🛍 PROMPT: Mahsulot flat-lay (ChatGPT)",
-     "prompt": "Top-down flat lay photo of [mahsulot] with soft shadows on a pastel background, neat composition, plenty of empty space for text, bright even lighting, 4:5 aspect ratio",
-     "note": "[mahsulot] o'rniga mahsulotingizni yozing. Bo'sh joyga infografika matnini qo'shsangiz bo'ladi."},
+Дешёвый контент экономит деньги сегодня. Качественный приносит их завтра.""",
+"""💸 Neyroslop va sifat
 
-    {"img": "professional headshot portrait", "title": "🧑 PROMPT: Professional avatar (ChatGPT)",
-     "prompt": "Professional headshot portrait of a [erkak/ayol] in business casual clothing, soft studio lighting, neutral background, friendly expression, high detail, 1:1 aspect ratio",
-     "note": "[erkak/ayol] tanlang. Profil rasmi yoki biznes avatar uchun."},
+Neyroslop bu bir soniyada, o'ylamasdan qilingan arzon AI-kontent. Bir xil rasmlar, g'alati yuzlar, hamma allaqachon ko'rgan videolar.
 
-    # ---- BLOK 2: Nano Banana ----
-    {"img": "white background product", "title": "🧹 PROMPT: Fonni tozalash (Nano Banana)",
-     "prompt": "Replace the background with a clean pure white studio background, keep the product exactly the same, add a soft realistic shadow under it, professional e-commerce look",
-     "note": "Avval mahsulot rasmini yuklang, keyin shu buyruqni bering. Fon oq va toza bo'ladi."},
+U tiyin turadi. Va shuncha foyda keltiradi: odamlar to'xtamasdan aylantirib o'tib ketadi.
 
-    {"img": "photo retouch editing", "title": "✨ PROMPT: Foto retush (Nano Banana)",
-     "prompt": "Retouch this photo: improve the lighting, make the colors brighter and cleaner, remove small blemishes, keep it natural and realistic, high quality",
-     "note": "O'z suratingizni yuklang. Portret yoki mahsulot fotosini yaxshilash uchun."},
+Sifatli AI-kontent qimmatroq turadi:
+🔹 pullik vositalar kerak, ular esa qimmatlashyapti
+🔹 g'oya va o'nlab generatsiyaga vaqt kerak
+🔹 nima sotayotganini tushunadigan, didli odam kerak
 
-    {"img": "old photo restoration", "title": "🖼 PROMPT: Eski suratni tiklash (Nano Banana)",
-     "prompt": "Restore this old photo: remove scratches and damage, sharpen the details, fix the faded colors, keep faces natural and realistic, high resolution",
-     "note": "Eski oilaviy suratni yuklang. Bu xizmatni odamlarga sotish ham mumkin."},
+Lekin aynan shunday kontent e'tiborni ushlab turadi, ishonch uyg'otadi va sotadi.
 
-    {"img": "miniature collectible figurine", "title": "🧸 PROMPT: Figurka uslubi (Nano Banana)",
-     "prompt": "Turn this photo into a cute collectible miniature figurine style, soft studio lighting, detailed, placed on a small round base, keep the person recognizable",
-     "note": "O'z suratingizni yuklang. Qiziqarli, tez tarqaladigan kontent uchun."},
+Arzon kontent bugun pulni tejaydi. Sifatlisi ertaga pul olib keladi.""")
 
-    {"img": "fashion outfit style", "title": "👗 PROMPT: Kiyim yoki fon almashtirish (Nano Banana)",
-     "prompt": "Change the outfit to [kiyim turi], keep the same person and pose, realistic fabric and lighting, natural result",
-     "note": "[kiyim turi] o'rniga kerakli kiyimni yozing (masalan: elegant suit, summer dress)."},
+EVENING[25] = P(
+"""✨ Промпт: новогодний товар
 
-    # ---- BLOK 3: Seedream ----
-    {"img": "advertising creative banner", "title": "🎯 PROMPT: Reklama kreativi (Seedream)",
-     "prompt": "Advertising creative for [mahsulot], bold modern layout, product in the center, empty headline space at the top, vibrant brand colors, high contrast, 4:5 aspect ratio",
-     "note": "[mahsulot] o'rniga mahsulotni yozing. Target reklama uchun tayyor asos."},
+Товар на фоне ёлки и тёплых огоньков. Для праздничных постов, рекламы и карточек.
 
-    {"img": "promotional poster design", "title": "📢 PROMPT: Reklama posteri (Seedream)",
-     "prompt": "Promotional poster, clean background, headline text at the top: '[SARLAVHA]', product photo below, modern minimal design, high legibility, 4:5 aspect ratio",
-     "note": "[SARLAVHA] o'rniga o'z matningizni yozing (masalan: YOZGI CHEGIRMA)."},
+Скопируйте промпт 👇""",
+"""✨ Prompt: yangi yil mahsuloti
 
-    {"img": "luxury product hero", "title": "💎 PROMPT: Premium mahsulot rasmi (Seedream)",
-     "prompt": "Premium hero shot of [mahsulot], dramatic studio lighting, elegant reflective surface, luxury mood, ultra detailed, 4K quality, 4:5 aspect ratio",
-     "note": "[mahsulot] o'rniga mahsulotni yozing. Yuqori sifatli, qimmat ko'rinish uchun."},
+Archa va iliq chiroqlar fonidagi mahsulot. Bayram postlari, reklama va kartochkalar uchun.
 
-    {"img": "lifestyle product cozy", "title": "🌿 PROMPT: Lifestyle sahna (Seedream)",
-     "prompt": "Lifestyle scene with [mahsulot] in a cozy real setting, natural window light, warm tones, authentic mood, high detail, 4:5 aspect ratio",
-     "note": "[mahsulot] o'rniga mahsulotni yozing. Tabiiy, jonli reklama uchun."},
+Promptni nusxa oling 👇""",
+"Festive product photo of [your product] on a white marble surface, decorated Christmas tree with warm golden lights blurred in the background, small gift boxes, pine branches and red berries around, soft glowing light, cozy holiday atmosphere, realistic, high-end advertising style, vertical 4:5",
+"💡 Загрузите фото своего товара, чтобы AI поставил под ёлку именно его.",
+"💡 AI archa ostiga aynan sizning mahsulotingizni qo'yishi uchun uning rasmini yuklang.")
 
-    {"img": "branding style set", "title": "🎞 PROMPT: Bir uslubdagi to'plam (Seedream)",
-     "prompt": "Create a set of matching images for [brend/mavzu], consistent color palette and style, minimal modern aesthetic, social media ready, 1:1 aspect ratio",
-     "note": "[brend/mavzu] o'rniga brendingiz yoki mavzuni yozing. Yagona uslubli feed uchun."},
+# ===================== 26-KUN =====================
+MORNING[26] = T(
+"""🎄 Новогодняя нейрофотосессия
 
-    # ---- BLOK 4: Ideogram ----
-    {"img": "logo minimal design", "title": "🔤 PROMPT: Logo (Ideogram)",
-     "prompt": "Minimal modern logo for [brend nomi], clean typography, simple icon, [rang] and white color scheme, vector style, flat design, on a white background",
-     "note": "[brend nomi] va [rang] o'rniga o'zingiznikini yozing. Logo g'oyalari uchun."},
+До Нового года чуть больше месяца. Скоро всем понадобятся праздничные фото: для постов, рекламы, поздравлений и аватарок.
 
-    {"img": "event poster typography", "title": "🖋 PROMPT: Matnli poster (Ideogram)",
-     "prompt": "Event poster with bold readable text '[MATN]', modern design, balanced layout, attractive colors, clean typography, 4:5 aspect ratio",
-     "note": "[MATN] o'rniga afisha matnini yozing (masalan: OCHILISH 5-SENTABR)."},
+В декабре студии заняты, а на подготовку съёмки нет времени.
 
-    {"img": "cafe menu design", "title": "☕ PROMPT: Kafe menyusi (Ideogram)",
-     "prompt": "Elegant cafe menu design with readable text, sections for drinks and food, warm cozy colors, clean layout, decorative but legible typography, vertical format",
-     "note": "Kafe va restoran uchun menyu asosi. Keyin o'z narx va nomlaringizni qo'shasiz."},
+Нейрофотосессия решает это:
+✨ для брендов: товар в новогодних интерьерах, у ёлки, в подарочной упаковке
+✨ для блогеров: праздничные образы без поиска студии
+✨ контент готов заранее, до предновогодней суеты
 
-    {"img": "sale banner discount", "title": "🏷 PROMPT: Chegirma banneri (Ideogram)",
-     "prompt": "Sale banner with large bold text '[CHEGIRMA MATNI]', energetic colors, modern design, clear call to action, high legibility, 1:1 aspect ratio",
-     "note": "[CHEGIRMA MATNI] o'rniga yozing (masalan: -50% BUGUN)."},
+Хотите новогоднюю нейрофотосессию? Пишите мне в Direct Instagram, лучше заранее 👇""",
+"""🎄 Yangi yil neyrofotosessiyasi
 
-    {"img": "business card design", "title": "💳 PROMPT: Vizitka (Ideogram)",
-     "prompt": "Professional business card design for [kasb], name text '[ISM]', clean minimal layout, modern typography, elegant colors, horizontal format",
-     "note": "[kasb] va [ISM] o'rniga o'zingiznikini yozing."},
+Yangi yilgacha bir oydan sal ko'proq qoldi. Tez orada hammaga bayram rasmlari kerak bo'ladi: postlar, reklama, tabriklar va avatarlar uchun.
 
-    # ---- BLOK 5: Midjourney ----
-    {"img": "artistic portrait fine art", "title": "🎨 PROMPT: Badiiy portret (Midjourney)",
-     "prompt": "artistic portrait of a [erkak/ayol], cinematic lighting, dramatic mood, fine art photography, elegant, highly detailed, --ar 4:5",
-     "note": "[erkak/ayol] tanlang. Eslatma: Midjourney pullik, avval byudjetni o'ylang."},
+Dekabrda studiyalar band, suratga olishga tayyorlanishga esa vaqt yo'q.
 
-    {"img": "cinematic landscape golden", "title": "🎬 PROMPT: Kinematik sahna (Midjourney)",
-     "prompt": "cinematic scene of [manzara], golden hour light, atmospheric, film photography style, rich colors, ultra detailed, --ar 16:9",
-     "note": "[manzara] o'rniga manzarani yozing (masalan: mountain lake, old city street)."},
+Neyrofotosessiya buni hal qiladi:
+✨ brendlar uchun: yangi yil interyerlarida, archa yonida, sovg'a qadog'ida mahsulot
+✨ blogerlar uchun: studiya qidirmasdan bayramona obrazlar
+✨ kontent yangi yil oldi shov-shuvidan oldin tayyor
 
-    {"img": "luxury brand visual", "title": "💼 PROMPT: Brend vizuali (Midjourney)",
-     "prompt": "premium brand visual for [mahsulot], luxury aesthetic, soft studio lighting, elegant composition, minimal, high-end advertising style, --ar 4:5",
-     "note": "[mahsulot] o'rniga mahsulotni yozing. Qimmat brendlar uslubi uchun."},
+Yangi yil neyrofotosessiyasini xohlaysizmi? Instagram Direct'ga yozing, oldindan yozgan ma'qul 👇""")
 
-    {"img": "abstract wall art print", "title": "🖼 PROMPT: Print uchun art (Midjourney)",
-     "prompt": "beautiful abstract art for a wall print, [rang] color palette, modern elegant style, balanced composition, high resolution, --ar 3:4",
-     "note": "[rang] o'rniga rang yozing. Poster va futbolka printlari uchun."},
+EVENING[26] = T(
+"""🎨 Единый стиль Instagram
 
-    {"img": "aesthetic moody photography", "title": "🌙 PROMPT: Estetik kayfiyat (Midjourney)",
-     "prompt": "aesthetic moody photograph of [mavzu], soft muted tones, dreamy atmosphere, editorial style, artistic, highly detailed, --ar 4:5",
-     "note": "[mavzu] o'rniga mavzuni yozing. Estetik feed va moodboard uchun."},
+Когда человек заходит в профиль, он за секунду решает: подписаться или уйти. И первое, что он видит, это сетка постов.
 
-    # ---- YAKUNIY 5 KUN: universal promptlar ----
-    {"img": "content calendar plan", "title": "🗓 PROMPT: Kontent-reja (universal)",
-     "prompt": "Act as a social media expert. Create a 7-day content plan for my [soha] page. For each day give: a post idea, a short caption, and 5 relevant hashtags. Keep it simple and engaging.",
-     "note": "[soha] o'rniga sohangizni yozing (masalan: beauty salon, onlayn do'kon). ChatGPT yoki Gemini'ga bering."},
+Если все фото разные по цвету и свету, профиль выглядит хаотично. Если в едином стиле, он выглядит как бренд.
 
-    {"img": "writing laptop caption", "title": "✍️ PROMPT: Post uchun matn (universal)",
-     "prompt": "Write 3 short engaging Instagram captions about [mavzu]. Friendly tone, include a question to boost comments, and add a clear call to action.",
-     "note": "[mavzu] o'rniga mavzuni yozing. 3 xil variant olasiz."},
+Как сделать это с AI:
+🔹 выберите 2-3 основных цвета
+🔹 определите тип света: тёплый, холодный, мягкий
+🔹 используйте один и тот же референс или одну часть промпта для всех картинок
 
-    {"img": "ecommerce product listing", "title": "🛒 PROMPT: Mahsulot tavsifi (universal)",
-     "prompt": "Write a clear selling product description for [mahsulot]. Include the main benefits, who it is for, and why to buy it. Keep it short and persuasive.",
-     "note": "[mahsulot] o'rniga mahsulotni yozing. Marketplace uchun tayyor tavsif."},
+Так даже разные товары будут выглядеть как одна коллекция.""",
+"""🎨 Instagram'da yagona uslub
 
-    {"img": "video filming reels", "title": "🎬 PROMPT: Reels ssenariysi (universal)",
-     "prompt": "Write a 30-second Reels script about [mavzu]. Give a strong hook in the first line, 3 short main points, and a call to action at the end.",
-     "note": "[mavzu] o'rniga mavzuni yozing. Qisqa video uchun ssenariy."},
+Odam profilga kirganda bir soniyada qaror qiladi: obuna bo'lish yoki chiqib ketish. Va u birinchi ko'radigan narsa postlar to'ri.
 
-    {"img": "ideas brainstorm creative", "title": "💡 PROMPT: G'oyalar generatori (universal)",
-     "prompt": "Give me 10 fresh content ideas for [soha] that can go viral. For each idea, add one sentence explaining why it works.",
-     "note": "[soha] o'rniga sohangizni yozing. Kontent g'oyalari tugaganda ishlating."},
-]
+Agar barcha rasmlar rangi va yorug'ligi bo'yicha har xil bo'lsa, profil tartibsiz ko'rinadi. Yagona uslubda bo'lsa, brenddek ko'rinadi.
 
+AI bilan buni qanday qilish mumkin:
+🔹 2-3 ta asosiy rang tanlang
+🔹 yorug'lik turini belgilang: iliq, sovuq, yumshoq
+🔹 barcha rasmlar uchun bitta referens yoki promptning bitta qismidan foydalaning
 
-# ============================================
-# UNSPLASH RASM
-# ============================================
-def get_image_url(query: str):
-    if not UNSPLASH_ACCESS_KEY:
-        return None
-    try:
-        r = requests.get(
-            "https://api.unsplash.com/photos/random",
-            headers={"Authorization": f"Client-ID {UNSPLASH_ACCESS_KEY}"},
-            params={"query": query, "orientation": "landscape"},
-            timeout=10,
-        )
-        r.raise_for_status()
-        return r.json()["urls"]["regular"]
-    except Exception as e:
-        logger.error("Rasm olishda xato (%s): %s", query, e)
-        return None
+Shunda hatto turli mahsulotlar ham bitta kolleksiyadek ko'rinadi.""")
 
+# ===================== 27-KUN =====================
+MORNING[27] = T(
+"""💌 Поздравления клиентам от бренда
 
-# ============================================
-# PUBLIKATSIYA
-# ============================================
-async def publish_morning():
+Праздники это повод напомнить о себе без навязчивой рекламы.
+
+С AI можно быстро сделать:
+🎉 открытку от бренда с вашим товаром или логотипом
+🎉 поздравительные сторис
+🎉 персональные открытки для постоянных клиентов
+
+Клиенту приятно, когда о нём помнят. А бренд, который поздравил, вспоминают, когда нужно что-то купить.
+
+Подготовьте новогодние открытки заранее, и в декабре останется только их отправить.""",
+"""💌 Brenddan mijozlarga tabriklar
+
+Bayramlar bu zerikarli reklamasiz o'zingizni eslatish uchun bahona.
+
+AI bilan tez qilish mumkin:
+🎉 mahsulotingiz yoki logotipingiz bilan brend otkritkasi
+🎉 tabrik storislari
+🎉 doimiy mijozlar uchun shaxsiy otkritkalar
+
+Mijozni eslab qolishsa, unga yoqadi. Tabriklagan brend esa biror narsa sotib olish kerak bo'lganda yodga tushadi.
+
+Yangi yil otkritkalarini oldindan tayyorlang, dekabrda faqat yuborish qoladi.""")
+
+EVENING[27] = P(
+"""✨ Промпт: новогодний портрет
+
+Уютный праздничный портрет у ёлки с какао и тёплыми огоньками. Для аватарки, поста и поздравления.
+
+Скопируйте промпт 👇""",
+"""✨ Prompt: yangi yil portreti
+
+Archa yonida kakao va iliq chiroqlar bilan shinam bayramona portret. Avatar, post va tabrik uchun.
+
+Promptni nusxa oling 👇""",
+"Cozy New Year portrait of a smiling woman in a cream knitted sweater sitting by a decorated Christmas tree, holding a cup of hot cocoa, warm fairy lights bokeh in the background, soft golden light on the face, natural skin texture, festive calm mood, shot on 85mm lens, realistic, vertical 4:5",
+"💡 Загрузите своё фото как референс, если генератор это позволяет, тогда на портрете будете вы.",
+"💡 Generator imkon bersa, o'z rasmingizni referens sifatida yuklang, shunda portretda siz bo'lasiz.")
+
+# ===================== 28-KUN =====================
+MORNING[28] = T(
+"""🙂 AI-аватар для соцсетей
+
+Аватар это первое, что люди видят в комментариях, переписке и профиле. По нему решают, кто перед ними.
+
+С AI можно сделать аватар:
+✅ в деловом стиле для работы
+✅ в фирменных цветах бренда
+✅ для экспертов, которые не любят фотографироваться
+
+Совет: сохраните сходство с собой. Если на аватаре вы выглядите совсем иначе, при встрече клиент может почувствовать обман.
+
+Хороший аватар это вы в лучшем свете, а не другой человек.""",
+"""🙂 Ijtimoiy tarmoqlar uchun AI-avatar
+
+Avatar bu odamlar izohlarda, yozishmalarda va profilda birinchi ko'radigan narsa. Unga qarab kim bilan gaplashayotganini hal qilishadi.
+
+AI bilan avatar qilish mumkin:
+✅ ish uchun rasmiy uslubda
+✅ brendning firma ranglarida
+✅ suratga tushishni yoqtirmaydigan ekspertlar uchun
+
+Maslahat: o'zingizga o'xshashlikni saqlang. Agar avatarda butunlay boshqacha ko'rinsangiz, uchrashganda mijoz aldanganini his qilishi mumkin.
+
+Yaxshi avatar bu eng yaxshi ko'rinishdagi siz, boshqa odam emas.""")
+
+EVENING[28] = T(
+"""⏳ Контент, когда нет времени снимать
+
+Болезнь, дети, отпуск, завал на работе. Бывает, что снимать некогда, а пауза в соцсетях бьёт по продажам.
+
+AI помогает держать профиль живым:
+🔹 сделать фото товаров без съёмки
+🔹 подготовить запас постов на неделю вперёд
+🔹 быстро сделать визуал к срочной акции
+
+Совет: заведите запас из 10-15 готовых картинок. В трудную неделю вы просто публикуете, а не паникуете.""",
+"""⏳ Suratga olishga vaqt yo'q bo'lganda kontent
+
+Kasallik, bolalar, ta'til, ishdagi tirbandlik. Ba'zan suratga olishga vaqt bo'lmaydi, ijtimoiy tarmoqlardagi tanaffus esa sotuvga ta'sir qiladi.
+
+AI profilni jonli ushlab turishga yordam beradi:
+🔹 suratga olishsiz mahsulot rasmlarini qilish
+🔹 bir hafta oldinga postlar zaxirasini tayyorlash
+🔹 shoshilinch aksiya uchun tez vizual qilish
+
+Maslahat: 10-15 ta tayyor rasmdan zaxira qilib qo'ying. Og'ir haftada vahimaga tushmasdan, shunchaki joylab borasiz.""")
+
+# ===================== 29-KUN =====================
+MORNING[29] = POLL(
+    "Будете делать новогодний контент с AI?",
+    ["Да, уже делаю", "Да, планирую", "Пока не знаю", "Нет"],
+    "Yangi yil kontentini AI bilan qilasizmi?",
+    ["Ha, allaqachon qilyapman", "Ha, rejalashtiryapman", "Hali bilmayman", "Yo'q"])
+
+EVENING[29] = T(
+"""🤔 Миф: AI это бесплатно
+
+Многие думают: раз есть бесплатные нейросети, значит AI-контент ничего не стоит.
+
+На деле бесплатные версии обычно:
+🔹 дают мало генераций в день
+🔹 работают медленнее
+🔹 выдают картинки ниже качеством
+🔹 могут ставить водяной знак или ограничивать коммерческое использование
+
+Для проб и учёбы бесплатного хватает. Для бизнеса и клиентов нужны платные инструменты, время и опыт.
+
+Поэтому качественный AI-контент стоит денег. Как и любая профессиональная работа.""",
+"""🤔 Afsona: AI bepul
+
+Ko'pchilik o'ylaydi: bepul neyrotarmoqlar bor ekan, demak AI-kontent hech narsa turmaydi.
+
+Aslida bepul versiyalar odatda:
+🔹 kuniga kam generatsiya beradi
+🔹 sekinroq ishlaydi
+🔹 sifati pastroq rasm chiqaradi
+🔹 suv belgisi qo'yishi yoki tijoriy foydalanishni cheklashi mumkin
+
+Sinab ko'rish va o'rganish uchun bepuli yetadi. Biznes va mijozlar uchun esa pullik vositalar, vaqt va tajriba kerak.
+
+Shuning uchun sifatli AI-kontent pul turadi. Har qanday professional ish kabi.""")
+
+# ===================== 30-KUN =====================
+MORNING[30] = T(
+"""🎁 Новогодний контент лучше сделать сейчас
+
+Завтра декабрь. Самый горячий месяц для продаж и самый загруженный для всех, кто делает контент.
+
+Что подготовить уже сейчас:
+🔸 праздничные фото товаров
+🔸 баннеры для новогодних акций
+🔸 открытки и поздравления для клиентов
+🔸 сторис с подборками подарков
+
+Кто готовит контент заранее, в декабре спокойно продаёт. Кто откладывает, в декабре срочно ищет, кто бы всё сделал.""",
+"""🎁 Yangi yil kontentini hozir qilgan ma'qul
+
+Ertaga dekabr. Sotuv uchun eng qaynoq oy va kontent qiladigan hamma uchun eng band oy.
+
+Hozirdan nimani tayyorlash kerak:
+🔸 mahsulotlarning bayramona rasmlari
+🔸 yangi yil aksiyalari uchun bannerlar
+🔸 mijozlar uchun otkritka va tabriklar
+🔸 sovg'alar to'plamlari bilan storislar
+
+Kontentni oldindan tayyorlagan odam dekabrda xotirjam sotadi. Kechiktirgan esa dekabrda hammasini shoshilinch qilib beradigan odam qidiradi.""")
+
+EVENING[30] = P(
+"""✨ Промпт: новогодний интерьер
+
+Уютная гостиная в новогоднюю ночь: ёлка, свечи, снег за окном. Для интерьерных брендов, декора и праздничных постов.
+
+Скопируйте промпт 👇""",
+"""✨ Prompt: yangi yil interyeri
+
+Yangi yil kechasidagi shinam mehmonxona: archa, shamlar, deraza ortida qor. Interyer brendlari, dekor va bayram postlari uchun.
+
+Promptni nusxa oling 👇""",
+"Festive Scandinavian living room on New Year's Eve, decorated Christmas tree with warm white lights, cozy armchair with a knitted blanket, candles on a wooden coffee table, snow falling outside a large window, soft warm evening light, calm magical atmosphere, realistic interior photography, horizontal 16:9",
+"💡 Добавьте в промпт свой товар, например ваш диван или ваши свечи, и получите праздничное фото для рекламы.",
+"💡 Promptga o'z mahsulotingizni qo'shing, masalan divaningiz yoki shamlaringizni, va reklama uchun bayramona rasm oling.")
+
+
+# ----------------------------------------------------------------------
+# YUBORISH
+# ----------------------------------------------------------------------
+def esc(s):
+    return html.escape(s, quote=False)
+
+
+def render(post, lang):
+    parts = [esc(post[lang])]
+    if post["kind"] == "prompt":
+        parts.append("<pre>" + esc(post["prompt"]) + "</pre>")
+        parts.append(esc(post[lang + "_after"]))
+    parts.append(esc(CTA[lang]))
+    parts.append(esc(HASHTAGS))
+    return "\n\n".join(parts)
+
+
+async def send_one(post, lang):
+    for attempt in range(1, 4):
+        try:
+            if post["kind"] == "poll":
+                await bot.send_poll(
+                    chat_id=CHANNEL_ID,
+                    question=post[lang]["q"],
+                    options=post[lang]["options"],
+                    is_anonymous=True,
+                )
+            else:
+                await bot.send_message(
+                    chat_id=CHANNEL_ID,
+                    text=render(post, lang),
+                    parse_mode=ParseMode.HTML,
+                    link_preview_options=LinkPreviewOptions(is_disabled=True),
+                )
+            log.info("Yuborildi: %s", lang)
+            return
+        except Exception as e:
+            log.error("Xato (%s, urinish %d): %s", lang, attempt, e)
+            await asyncio.sleep(10)
+
+
+async def publish(slot):
     day = cycle_day()
-    post = MORNING_POSTS[day - 1]
-    logger.info("📰 Ertalab, sikl kuni %s", day)
-
-    body = post["text"] + "\n\n" + get_cta(day) + "\n\n" + HASHTAGS
-    img = get_image_url(post["img"])
-    try:
-        if img and len(body) <= TELEGRAM_CAPTION_LIMIT:
-            await bot.send_photo(chat_id=CHANNEL_USERNAME, photo=img, caption=body)
-            logger.info("Ertalab rasm bilan (%s belgi)", len(body))
-        else:
-            await bot.send_message(chat_id=CHANNEL_USERNAME, text=body,
-                                   disable_web_page_preview=True)
-            logger.info("Ertalab matn bilan (%s belgi)", len(body))
-    except Exception as e:
-        logger.error("Ertalab publikatsiya xatosi: %s", e)
+    table = MORNING if slot == "morning" else EVENING
+    post = table.get(day)
+    if not post:
+        log.info("Kun %d, %s: post yo'q, o'tkazib yuborildi", day, slot)
+        return
+    log.info("Kun %d, %s: yuborilmoqda", day, slot)
+    await send_one(post, "ru")
+    await asyncio.sleep(3)
+    await send_one(post, "uz")
 
 
-async def publish_evening():
-    day = cycle_day()
-    post = EVENING_POSTS[day - 1]
-    logger.info("🎨 Kechqurun, sikl kuni %s", day)
-
-    caption = (
-        esc(post["title"])
-        + "\n\nPROMPT (nusxa oling):\n"
-        + "<pre>" + esc(post["prompt"]) + "</pre>\n\n"
-        + esc(post["note"]) + "\n\n"
-        + esc(get_cta(day)) + "\n\n"
-        + esc(HASHTAGS)
-    )
-    img = get_image_url(post["img"])
-    try:
-        if img and len(caption) <= TELEGRAM_CAPTION_LIMIT:
-            await bot.send_photo(chat_id=CHANNEL_USERNAME, photo=img, caption=caption,
-                                 parse_mode=ParseMode.HTML)
-            logger.info("Kechqurun rasm bilan (%s belgi)", len(caption))
-        else:
-            await bot.send_message(chat_id=CHANNEL_USERNAME, text=caption,
-                                   parse_mode=ParseMode.HTML, disable_web_page_preview=True)
-            logger.info("Kechqurun matn bilan (%s belgi)", len(caption))
-    except Exception as e:
-        logger.error("Kechqurun publikatsiya xatosi: %s", e)
-
-
-async def keep_alive_ping():
-    tz = timezone(timedelta(hours=5))
-    logger.info("💚 Keep-alive — Toshkent %s", datetime.now(tz).strftime("%H:%M"))
-
-
-# ============================================
-# MAIN
-# ============================================
 async def main():
     await bot.initialize()
-    me = await bot.get_me()
-    logger.info("Bot ulandi: @%s", me.username)
-    logger.info("Bugun sikl kuni: %s / %s", cycle_day(), CYCLE_DAYS)
-
-    if PUBLISH_ON_STARTUP:
-        await publish_morning()
 
     scheduler = AsyncIOScheduler(
         timezone="UTC",
         job_defaults={"misfire_grace_time": 3600, "coalesce": True},
     )
-    scheduler.add_job(publish_morning, CronTrigger(hour=5, minute=0, timezone="UTC"),
-                      id="morning", replace_existing=True)
-    scheduler.add_job(publish_evening, CronTrigger(hour=14, minute=0, timezone="UTC"),
-                      id="evening", replace_existing=True)
-    scheduler.add_job(keep_alive_ping, IntervalTrigger(minutes=10),
-                      id="keep_alive", replace_existing=True)
+    scheduler.add_job(publish, CronTrigger(hour=5, minute=0, timezone="UTC"), args=["morning"])
+    scheduler.add_job(publish, CronTrigger(hour=14, minute=0, timezone="UTC"), args=["evening"])
     scheduler.start()
 
-    logger.info("🚀 Bot v6.0 ishga tushdi. Ertalab 10:00, kechqurun 19:00 (Toshkent).")
+    now = tashkent_now()
+    log.info("Bot ishga tushdi. Toshkent vaqti: %s, sikl kuni: %d", now.strftime("%Y-%m-%d %H:%M"), cycle_day())
+
+    # 1-noyabr 19:00 dan keyin ishga tushirilsa, birinchi postni darhol chiqaradi
+    if now.date() == CATCHUP_DATE and now.hour >= 19:
+        log.info("Birinchi kechki post darhol chiqarilmoqda")
+        await publish("evening")
+
     while True:
         await asyncio.sleep(3600)
 
